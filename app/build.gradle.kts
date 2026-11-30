@@ -1,0 +1,53 @@
+import org.jetbrains.kotlin.gradle.dsl.JvmTarget
+import org.jetbrains.kotlin.gradle.tasks.KotlinCompile
+
+plugins {
+    id("com.android.application")
+    id("org.jetbrains.kotlin.plugin.compose")
+    id("com.google.devtools.ksp")
+    id("com.google.dagger.hilt.android")
+}
+
+android {
+    namespace = "com.iosmaps.rea"
+    compileSdk = 36
+    defaultConfig {
+        // Separate install identity: the original Maps app remains installed independently.
+        applicationId = "com.iosmaps.appleweb"
+        minSdk = 29 // unchanged Vela runtime requires Android 10
+        targetSdk = 36
+        versionCode = 1
+        versionName = "0.1"
+        // Apple place data and the existing Vela keyless route provider require no personal API key.
+        // Keep the original phone ABI policy for Vela's native libraries.
+        ndk { abiFilters += "arm64-v8a" }
+    }
+    buildFeatures { compose = true; buildConfig = true }
+    compileOptions {
+        isCoreLibraryDesugaringEnabled = true
+        sourceCompatibility = JavaVersion.VERSION_17
+        targetCompatibility = JavaVersion.VERSION_17
+    }
+    tasks.withType<KotlinCompile>().configureEach { compilerOptions.jvmTarget.set(JvmTarget.JVM_17) }
+}
+
+dependencies {
+    implementation(platform("androidx.compose:compose-bom:2025.12.01"))
+    implementation("androidx.compose.ui:ui")
+    implementation("androidx.compose.foundation:foundation")
+    implementation("androidx.compose.material3:material3")
+    implementation("androidx.compose.material:material-icons-extended")
+    implementation("androidx.activity:activity-compose:1.13.0")
+    implementation("androidx.core:core-ktx:1.18.0")
+    // Purpose: reuse the donor's Vela guidance screen in this application, with its Hilt graph.
+    // Invocation: Directions GO -> VelaNavigationActivity; Apple WebView remains in the back stack.
+    // Contract: identical donor modules, no Google map/navigation dependency; runtime validation pending.
+    implementation(project(":vela-app-runtime"))
+    implementation("com.google.dagger:hilt-android:2.60.1")
+    ksp("com.google.dagger:hilt-android-compiler:2.60.1")
+    implementation("io.coil-kt:coil-compose:2.7.0")
+    implementation("androidx.lifecycle:lifecycle-runtime-ktx:2.9.4")
+    // Look Around (ported from applemaps-consumer-nav): Apple coverage tiles are protobuf; GroundMetadataTile is checked in as lite Java.
+    implementation("com.google.protobuf:protobuf-javalite:3.22.3")
+    coreLibraryDesugaring("com.android.tools:desugar_jdk_libs:2.1.5")
+}
