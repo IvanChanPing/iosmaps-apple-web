@@ -16,8 +16,8 @@ android {
         applicationId = "com.iosmaps.appleweb"
         minSdk = 29 // unchanged Vela runtime requires Android 10
         targetSdk = 36
-        versionCode = 2
-        versionName = "0.2"
+        versionCode = 3
+        versionName = "0.3"
         // Apple place data and the existing Vela keyless route provider require no personal API key.
         // Keep the original phone ABI policy for Vela's native libraries.
         ndk { abiFilters += "arm64-v8a" }

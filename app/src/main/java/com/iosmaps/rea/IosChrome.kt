@@ -612,131 +612,21 @@ internal fun PlaceCard(
     }
 }
 
-/** Header row: share circle · name/category · X circle. Also the whole card at its small height.
- * Contract: Share delegates to PlaceActions, the same chooser/text used by More. Existing visual geometry unchanged.
- * Verification: source delegation reviewed; real Android chooser acceptance pending. */
+/** Purpose: bind both native sheet headers to the donor's actual title/actions layout.
+ * Invocation: separate card and search-sheet card. Contract: keep host close, favourites and Directions owners.
+ * Visual: donor typography, icon buttons and compact action row. Verification: source-only; device pending. */
 @Composable
 internal fun PlaceHeader(place: PlaceResult, onClose: () -> Unit) {
-    val context = LocalContext.current
-    Row(
-        Modifier.fillMaxWidth().padding(start = 6.dp, end = 6.dp, top = 5.dp, bottom = 5.dp), // thin like the search bar (user 2026-11-29); grabber overlays the top edge
-        verticalAlignment = Alignment.CenterVertically,
-    ) {
-        CircleIconButton(R.drawable.sf_square_and_arrow_up, "Share", {
-            PlaceActions.share(context, place)
-        }, iconHeight = 16.dp, size = 36.dp)
-        Column(Modifier.weight(1f).padding(horizontal = 8.dp), horizontalAlignment = Alignment.CenterHorizontally) {
-            BasicText(place.name, maxLines = 1, overflow = TextOverflow.Ellipsis, style = title17)
-            place.type?.let {
-                BasicText(it, maxLines = 1, style = TextStyle(fontFamily = MapsTypography.family, color = ChromeGlass.gray, fontSize = 13.sp, textAlign = TextAlign.Center))
-            }
-        }
-        CircleIconButton(R.drawable.sf_xmark, "Close", { DiagLog.post("place close"); onClose() }, iconHeight = 13.dp, size = 36.dp)
-    }
+    DonorPlaceHeader(place, onClose)
 }
 
-/** Purpose: source-backed actions, detail recovery, lazy photos and full rich Apple card sections.
- * Invocation: both native card layouts; userLocation supplies the existing distance display.
- * Contract: source photo order/attribution retained; Coil's bounded cache replaces eager bitmap retention.
- * Visual: horizontal thumbnail scrolling, tappable animated viewer, then vertically scrolling rich sections.
- * Verification: live parser and syntax checks; Android compilation and real UI remain pending. */
+/** Purpose: reuse the donor's formatted place content instead of plain-text sections.
+ * Invocation: both existing vertically scrolling card bodies.
+ * Contract: one host details store; donor receives the same rich object and existing action callbacks.
+ * Visual: gray canvas, rounded white platters, photo strip and ratings carousel. Verification: source-only. */
 @Composable
 internal fun PlaceBody(place: PlaceResult, userLocation: Pair<Double, Double>?) {
-    val context = LocalContext.current
-    LaunchedEffect(place.id) { PlaceDetailsStore.load(place.id) }
-    val d = PlaceDetailsStore.details.takeIf { PlaceDetailsStore.forId == place.id }
-    val detailState = if (PlaceDetailsStore.forId == place.id) PlaceDetailsStore.state else PlaceLoadState.Loading
-    fun open(intent: Intent, what: String) = try {
-        context.startActivity(intent); DiagLog.post("place $what")
-    } catch (e: Exception) {
-        DiagLog.post("place $what failed: ${e.javaClass.simpleName}")
-        Toast.makeText(context, "No app can open this", Toast.LENGTH_SHORT).show()
-    }
-    Column(Modifier.fillMaxWidth()) {
-        Row(Modifier.fillMaxWidth().padding(horizontal = 16.dp), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-            ActionButton(R.drawable.sf_car_fill, ChromeText.directions, primary = true, enabled = true, Modifier.weight(1f)) {
-                // Native Directions first; GO opens the existing Vela guidance screen.
-                DiagLog.post("place directions"); Directions.open(place)
-            }
-            ActionButton(R.drawable.sf_phone_fill, ChromeText.call, primary = false, enabled = d?.phone != null, Modifier.weight(1f)) {
-                d?.phone?.let { open(Intent(Intent.ACTION_DIAL, Uri.parse("tel:" + it.filter { c -> c.isDigit() || c == '+' })), "call") }
-            }
-            ActionButton(R.drawable.sf_safari_fill, ChromeText.website, primary = false, enabled = d?.website != null, Modifier.weight(1f)) {
-                d?.website?.let { open(Intent(Intent.ACTION_VIEW, Uri.parse(it)), "website") }
-            }
-        }
-        Spacer(Modifier.height(16.dp))
-        if (detailState == PlaceLoadState.Failed) {
-            BasicText("Details couldn't load. Retry", Modifier.fillMaxWidth().clickable(role = Role.Button) { PlaceDetailsStore.load(place.id) }.padding(16.dp),
-                style = TextStyle(fontFamily = MapsTypography.family, color = ChromeGlass.blue, fontSize = 15.sp))
-        }
-        Row(Modifier.fillMaxWidth().padding(horizontal = 16.dp)) {
-            InfoCell(ChromeText.hours, when (d?.openNow) { true -> ChromeText.open; false -> ChromeText.closed; null -> "–" },
-                when (d?.openNow) { true -> ChromeGlass.green; false -> ChromeGlass.red; null -> ChromeGlass.gray }, Modifier.weight(1f))
-            val ratingLabel = (d?.source?.ratingSource ?: "Rating") + (d?.ratingCount?.let { " (${compactCount(it)})" } ?: "")
-            InfoCell(ratingLabel, d?.rating?.let { "★ " + String.format(Locale.US, "%.1f", it) } ?: "–", Color.Black, Modifier.weight(1f))
-            InfoCell(ChromeText.distance, userLocation?.let { formatDistance(it, place) } ?: "–", Color.Black, Modifier.weight(1f))
-        }
-        Spacer(Modifier.height(16.dp))
-        val gallery = d?.source?.let(PlacePhotoGallery::photos).orEmpty()
-        androidx.compose.foundation.lazy.LazyRow(
-            Modifier.fillMaxWidth().padding(horizontal = 16.dp),
-            horizontalArrangement = Arrangement.spacedBy(8.dp),
-        ) {
-            items(gallery.size) { index ->
-                val photo = gallery[index]
-                var failed by remember(place.id, photo.url) { mutableStateOf(false) }
-                var attempt by remember(place.id, photo.url) { androidx.compose.runtime.mutableIntStateOf(0) }
-                Box(Modifier.height(ChromeGlass.photoHeight).width(ChromeGlass.photoHeight * 1.33f)
-                    .clip(RoundedCornerShape(ChromeGlass.photoCorner)).background(Color(0x14767680))
-                    .clickable(role = Role.Button) { PlacePhotoGallery.open(gallery, index) },
-                    contentAlignment = Alignment.Center) {
-                    key(photo.url, attempt) {
-                        coil.compose.AsyncImage(
-                            model = photo.url, contentDescription = "Open photo ${index + 1} of ${place.name}",
-                            contentScale = ContentScale.Crop, modifier = Modifier.matchParentSize(),
-                            onSuccess = { failed = false }, onError = { failed = true },
-                        )
-                    }
-                    if (failed) BasicText("Retry photo", Modifier.clickable { failed = false; attempt++ }.padding(12.dp),
-                        style = TextStyle(fontFamily = MapsTypography.family, color = ChromeGlass.blue, fontSize = 13.sp))
-                }
-            }
-        }
-        if (detailState == PlaceLoadState.Ready && gallery.isEmpty()) {
-            BasicText("No photos available", Modifier.padding(16.dp),
-                style = TextStyle(fontFamily = MapsTypography.family, color = ChromeGlass.gray, fontSize = 13.sp))
-        }
-        d?.source?.let { ApplePlaceSections(it) }
-        Spacer(Modifier.height(ChromeGlass.pillHeight + 32.dp)) // room for the floating pill
-    }
-}
-
-@Composable
-private fun ActionButton(icon: Int, label: String, primary: Boolean, enabled: Boolean, modifier: Modifier, onClick: () -> Unit) {
-    val content = if (primary) Color.White else ChromeGlass.blue
-    Column(
-        modifier.height(ChromeGlass.actionHeight).clip(RoundedCornerShape(ChromeGlass.actionCorner))
-            .background(if (primary) ChromeGlass.blue else ChromeGlass.blueTint)
-            .clickable(enabled = enabled, onClick = onClick)
-            .padding(vertical = 8.dp),
-        horizontalAlignment = Alignment.CenterHorizontally,
-        verticalArrangement = Arrangement.Center,
-    ) {
-        val a = if (enabled) 1f else 0.4f
-        Image(painterResource(icon), contentDescription = null, modifier = Modifier.height(18.dp), colorFilter = ColorFilter.tint(content.copy(alpha = a)))
-        Spacer(Modifier.height(4.dp))
-        BasicText(label, style = TextStyle(fontFamily = MapsTypography.family, color = content.copy(alpha = a), fontSize = 13.sp, fontWeight = FontWeight.SemiBold))
-    }
-}
-
-@Composable
-private fun InfoCell(caption: String, value: String, valueColor: Color, modifier: Modifier) {
-    Column(modifier, horizontalAlignment = Alignment.CenterHorizontally) {
-        BasicText(caption, maxLines = 1, overflow = TextOverflow.Ellipsis, style = TextStyle(fontFamily = MapsTypography.family, color = ChromeGlass.gray, fontSize = 12.sp, textAlign = TextAlign.Center))
-        Spacer(Modifier.height(2.dp))
-        BasicText(value, style = TextStyle(fontFamily = MapsTypography.family, color = valueColor, fontSize = 15.sp, fontWeight = FontWeight.SemiBold, textAlign = TextAlign.Center))
-    }
+    DonorPlaceBody(place, userLocation)
 }
 
 /** Purpose/Visual: floating "+ ☆ …" capsule; Favourite toggles a filled blue star and persistent local record.
@@ -765,20 +655,4 @@ internal fun PlaceActionPill(modifier: Modifier, place: PlaceResult?, enabled: B
             }
         }
     }
-}
-
-private fun compactCount(n: Int): String = when {
-    n >= 1_000_000 -> String.format(Locale.US, "%.1fM", n / 1_000_000.0)
-    n >= 1_000 -> String.format(Locale.US, "%.1fK", n / 1_000.0)
-    else -> n.toString()
-}
-
-/** Purpose: format place distance with the same unit/rounding policy as Directions.
- * Invocation: PlaceBody distance cell. Contract: existing Android geodesic calculation returns meters;
- * DistanceUnits owns conversion and locale formatting. No location-service lookup.
- * Visual: existing distance cell, localized numbers. Verification: source/syntax; device UI pending. */
-private fun formatDistance(from: Pair<Double, Double>, to: PlaceResult): String {
-    val r = FloatArray(1)
-    Location.distanceBetween(from.first, from.second, to.lat, to.lon, r)
-    return DistanceUnits.format(r[0].toDouble())
 }

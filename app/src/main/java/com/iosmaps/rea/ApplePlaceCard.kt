@@ -2,6 +2,7 @@ package com.iosmaps.rea
 
 import androidx.compose.animation.*
 import androidx.compose.animation.core.tween
+import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.text.BasicText
@@ -69,70 +70,72 @@ fun PlacePhotoGalleryHost() {
     }
 }
 
-/** Purpose: expose the source-backed Apple fields omitted by the former basic card.
- * Invocation: PlaceBody, beneath photos, in its existing vertical scroll container.
- * Contract: absent values stay absent; provider attribution/links remain attached to content.
- * Visual: native Hours, About, Good to Know, reviews, actions, venue and related-place sections.
- * Verification: live-source parser contract and syntax; card scrolling/link interaction pending. */
-@Composable
-internal fun ApplePlaceSections(place: Place) {
-    Column(Modifier.fillMaxWidth().padding(horizontal = 16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
-        place.hours?.let { PlaceSection("Hours", listOfNotNull(it, place.nextTransition).joinToString("\n")) }
-        if (place.weeklyHours.isNotEmpty()) PlaceSection("Weekly Hours", place.weeklyHours.joinToString("\n"))
-        place.availablePhotoCount?.takeIf { it > place.photoUrls.size }?.let { total ->
-            Credit("${place.photoUrls.size} photos loaded · $total listed by Apple Maps",
-                "https://maps.apple.com/place?coordinate=${place.lat},${place.lon}")
-        }
-        if (place.address.isNotBlank()) PlaceSection("Address", place.address)
-        place.description?.let { PlaceSection("About", it) }
-        place.aboutAttribution?.let { Credit(it.text, it.uri) }
-        if (place.amenities.isNotEmpty()) PlaceSection("Good to Know", place.amenities.joinToString(" · "))
-        place.placeActions.forEach { Credit(it.kind.name.lowercase().replaceFirstChar(Char::uppercase), it.url) }
-        place.menuUrl?.let { Credit("Menu", it) }
-        place.reviews.forEach { review ->
-            PlaceSection(review.author.ifBlank { "Review" }, review.text)
-            review.authorUri?.let { Credit("Review source", it) }
-        }
-        if (place.reviews.isNotEmpty()) place.ratingSource?.let { Credit(it, null) }
-        place.airportDetails?.let { airport ->
-            airport.code?.let { PlaceSection("Airport", it) }
-            airport.terminals.forEach { PlaceSection(it.name, it.levels.joinToString(" · ")) }
-            if (airport.airlines.isNotEmpty()) PlaceSection("Airlines", airport.airlines.joinToString(" · "))
-            airport.elevationMeters?.let { PlaceSection("Elevation", "${it.toInt()} m") }
-            airport.browseCategories.forEach { category ->
-                BasicText(category.label, Modifier.fillMaxWidth().clickable { PlaceSearch.search(category.query) }.padding(vertical = 8.dp),
-                    style = TextStyle(fontFamily = MapsTypography.family, color = ChromeGlass.blue, fontSize = 16.sp))
-            }
-        }
-        if (place.relatedPlaces.isNotEmpty()) {
-            PlaceSection("Also Here", "")
-            place.relatedPlaces.forEach { related ->
-                BasicText(related.name, Modifier.fillMaxWidth().clickable { PlaceSearch.openPlaceId(related.id) }.padding(vertical = 10.dp),
-                    style = TextStyle(fontFamily = MapsTypography.family, color = ChromeGlass.blue, fontSize = 16.sp))
-            }
-        }
-        place.dataAttributions.forEach { Credit(it.text, it.uri) }
-        Credit("Apple Maps place information", "https://maps.apple.com/place?coordinate=${place.lat},${place.lon}")
-    }
-}
+/** Purpose: adapt the existing rich-data owner to the donor card without a second fetch/cache.
+ * Invocation: both host card layouts. Contract: loading/failure remain explicit and place-ID scoped.
+ * Visual: donor section order, rounded platters, photo and review strips; no raw metadata dump.
+ * Verification: donor source/resource closure and syntax; updated Android rendering remains untested. */
+private fun donorPlace(place: PlaceResult): Place =
+    PlaceDetailsStore.details.takeIf { PlaceDetailsStore.forId == place.id }?.source
+        ?: Place(place.name, place.type.orEmpty(), "", place.address.orEmpty(), place.lat, place.lon)
 
 @Composable
-private fun PlaceSection(title: String, text: String) {
-    Column(Modifier.fillMaxWidth().padding(top = 8.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
-        BasicText(title, style = TextStyle(fontFamily = MapsTypography.family, fontSize = 20.sp, fontWeight = FontWeight.Bold, color = Color.Black))
-        if (text.isNotBlank()) BasicText(text, style = TextStyle(fontFamily = MapsTypography.family, fontSize = 16.sp, color = Color.Black))
-    }
-}
-
-@Composable
-private fun Credit(text: String, url: String?) {
-    val uri = LocalUriHandler.current
+internal fun DonorPlaceHeader(place: PlaceResult, onClose: () -> Unit) {
+    LaunchedEffect(place.id) { PlaceDetailsStore.load(place.id) }
+    val source = donorPlace(place)
     val context = LocalContext.current
-    val allowed = url?.takeIf { it.startsWith("https://") || it.startsWith("http://") }
-    BasicText(text, Modifier.fillMaxWidth().then(if (allowed == null) Modifier else Modifier.clickable {
-        try { uri.openUri(allowed) } catch (_: android.content.ActivityNotFoundException) {
-            android.widget.Toast.makeText(context, "No app can open this link", android.widget.Toast.LENGTH_SHORT).show()
+    com.example.applemaps.ui.theme.AppleMapsTheme(darkTheme = false) {
+        Column(Modifier.fillMaxWidth().background(Color(0xFFF2F2F2)).padding(top = 12.dp, bottom = 12.dp)) {
+            com.example.applemaps.ui.PlaceCardHeader(
+                source,
+                onDirections = { Directions.open(place) },
+                onMenu = {
+                    source.menuUrl?.let { url ->
+                        try {
+                            context.startActivity(android.content.Intent(android.content.Intent.ACTION_VIEW, android.net.Uri.parse(url)))
+                        } catch (_: android.content.ActivityNotFoundException) {
+                            android.widget.Toast.makeText(context, "No app can open this menu", android.widget.Toast.LENGTH_SHORT).show()
+                        }
+                    }
+                },
+                onClose = onClose,
+            )
         }
-    }).padding(vertical = 6.dp), style = TextStyle(fontFamily = MapsTypography.family, fontSize = 14.sp,
-        color = if (allowed == null) ChromeGlass.gray else ChromeGlass.blue))
+    }
+}
+
+@Composable
+internal fun DonorPlaceBody(place: PlaceResult, userLocation: Pair<Double, Double>?) {
+    LaunchedEffect(place.id) { PlaceDetailsStore.load(place.id) }
+    val source = donorPlace(place)
+    val state = if (PlaceDetailsStore.forId == place.id) PlaceDetailsStore.state else PlaceLoadState.Loading
+    val distanceMiles = userLocation?.let { from ->
+        val meters = FloatArray(1)
+        android.location.Location.distanceBetween(from.first, from.second, place.lat, place.lon, meters)
+        meters[0] / 1609.344
+    }
+    com.example.applemaps.ui.theme.AppleMapsTheme(darkTheme = false) {
+        Column(Modifier.fillMaxWidth().background(Color(0xFFF2F2F2))) {
+            if (state == PlaceLoadState.Failed) {
+                BasicText("Details couldn't load. Retry",
+                    Modifier.fillMaxWidth().clickable { PlaceDetailsStore.load(place.id, force = true) }.padding(20.dp),
+                    style = TextStyle(color = ChromeGlass.blue, fontSize = 15.sp))
+            } else {
+                com.example.applemaps.ui.PlaceCardBody(
+                    source,
+                    loading = state == PlaceLoadState.Loading,
+                    distanceMiles = distanceMiles,
+                    onDirections = { Directions.open(place) },
+                    onRelatedPlaceClick = { PlaceSearch.openPlaceId(it.id) },
+                    onAirportCategoryClick = { PlaceSearch.search(it.query) },
+                    onPhotoClick = { index, _ ->
+                        val photos = PlacePhotoGallery.photos(source)
+                        val url = source.photoUrls.getOrNull(index)
+                        val galleryIndex = photos.indexOfFirst { it.url == url }.takeIf { it >= 0 } ?: index
+                        PlacePhotoGallery.open(photos, galleryIndex)
+                    },
+                )
+            }
+            Spacer(Modifier.height(ChromeGlass.pillHeight + 32.dp))
+        }
+    }
 }
