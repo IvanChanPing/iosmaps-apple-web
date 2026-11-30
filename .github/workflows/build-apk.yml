@@ -1,10 +1,13 @@
 # Purpose: compile the checked-out Android source on GitHub and retain an installable APK.
-# Invocation: Actions > Build APK > Run workflow; publishing this file does not start compilation.
+# Invocation: every push to main, plus Actions > Build APK > Run workflow.
 # Contract: pinned runtimes and existing signing identity; no key material in source or artifacts.
 # Validation: YAML/shell/source checks locally; a real Actions run is required for CI acceptance.
 name: Build APK
 
 on:
+  push:
+    branches:
+      - main
   workflow_dispatch:
     inputs:
       publish_release:
@@ -14,10 +17,6 @@ on:
 
 permissions:
   contents: write
-
-concurrency:
-  group: android-build-${{ github.ref }}
-  cancel-in-progress: false
 
 jobs:
   build:
@@ -95,7 +94,7 @@ jobs:
           compression-level: 0
 
       - name: Publish release
-        if: ${{ inputs.publish_release }}
+        if: ${{ github.event_name == 'push' || inputs.publish_release }}
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
