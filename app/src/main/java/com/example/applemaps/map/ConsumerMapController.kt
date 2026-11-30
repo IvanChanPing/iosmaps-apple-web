@@ -484,6 +484,7 @@ class ConsumerMapController(private val context: Context) : LocationListener {
 
     private fun syncDesiredState() {
         setMapType(mapType)
+        call("setBottomPadding", desiredPadding.toString())
         call("setPin", desiredPin?.toString() ?: "null")
         call("setFavouritePlaces", desiredFavouritePlaces.toString())
         call("setBrowsePlaces", desiredBrowsePlaces?.toString() ?: "[]")
@@ -492,13 +493,13 @@ class ConsumerMapController(private val context: Context) : LocationListener {
         desiredManeuver?.let { call("setNavigationManeuver", it.toString()) }
         desiredUserLocation?.let { call("setUserLocation", JSONObject().put("latitude", it.latitude).put("longitude", it.longitude).toString()) }
         desiredCamera?.let { call("setCamera", it.toString()) }
-        call("setBottomPadding", desiredPadding.toString())
         if (pendingFit) { pendingFit = false; call("fitItems") }
     }
 
-    /** Purpose: keep Apple attribution and route framing above the measured native sheet.
-     * Invocation: home/directions layout. Contract: Android pixels converted to CSS pixels once.
-     * Visual: map content remains visible above the card. Verification: static only. */
+    /** Purpose: retain sheet obstruction for the next explicit camera move or result/route fit.
+     * Invocation: home/directions layout. Contract: convert Android pixels to CSS pixels, but never
+     * change the live camera just because search opens, closes or settles at another height.
+     * Visual: closing search leaves the map in place. Verification: source/syntax; device pending. */
     fun setBottomPadding(pixels: Int) {
         desiredPadding = (pixels / context.resources.displayMetrics.density).roundToInt().coerceAtLeast(0)
         call("setBottomPadding", desiredPadding.toString())
@@ -612,8 +613,11 @@ class ConsumerMapController(private val context: Context) : LocationListener {
     }
 
     private inner class Bridge {
+        // Purpose: readiness is idempotent for a live document. Repeated page-finished callbacks must
+        // not replay an old camera target after a user pan/search close. A real load resets ready.
+        // Verification: existing repeated-ready device logs and source checks; updated UI pending.
         @JavascriptInterface fun onReady() = main.post {
-            if (disposed) return@post
+            if (disposed || ready) return@post
             ready = true
             rendererState.value = ConsumerRendererState.Ready
             syncDesiredState()
@@ -792,11 +796,12 @@ private val CONSUMER_NAV_SCRIPT = """
   function setRoutes(payload){const ghost=payload?.ghost?coords(payload.ghost):null;clearRoutes();if(!state.map||!payload?.routes?.length)return;if(ghost&&ghost.length>1)line(ghost,{strokeColor:'#8e8e93',strokeOpacity:.46,lineWidth:5,lineCap:'round',lineJoin:'round'},false);payload.routes.forEach((r,i)=>{const firstOverlay=state.routeOverlays.length;const c=coords(r.points);if(c.length<2)return;if(i>0){line(c,{strokeColor:'#8e8e93',strokeOpacity:.62,lineWidth:4.5,lineCap:'round',lineJoin:'round'},false)}else{line(c,{strokeColor:'#ffffff',lineWidth:10,lineCap:'round',lineJoin:'round',strokeEnd:payload.reveal?0:1},true);if(r.traffic?.length){r.traffic.forEach(t=>{const seg=c.slice(Math.max(0,t.start),Math.min(c.length,t.end+1));if(seg.length>1)line(seg,{strokeColor:trafficColor(t.level),lineWidth:6,lineCap:'round',lineJoin:'round',strokeEnd:payload.reveal?0:1},true)})}else line(c,{strokeColor:'#007aff',lineWidth:6,lineCap:'round',lineJoin:'round',strokeEnd:payload.reveal?0:1},true)}state.routeOverlays.slice(firstOverlay).forEach(o=>{o.__consumerRouteIndex=i;o.enabled=true});if(r.time){const n=document.createElement('div');n.className='consumer-map-node consumer-route-label '+(i===0?'selected':'');n.innerHTML='<strong></strong><span></span>';n.querySelector('strong').textContent=r.time;n.querySelector('span').textContent=r.subtitle||'';n.style.pointerEvents='auto';n.onclick=()=>bridge()?.onRoute(i);document.body.appendChild(n);state.routeLabels.push({node:n,coordinate:r.points[Math.floor(r.points.length/2)]&&{latitude:r.points[Math.floor(r.points.length/2)][0],longitude:r.points[Math.floor(r.points.length/2)][1]}})}});const last=payload.routes[0].points[payload.routes[0].points.length-1];if(last){state.destination=node('consumer-destination');state.destinationData={latitude:last[0],longitude:last[1]}}queue();if(payload.reveal){const start=performance.now();const tick=now=>{const p=Math.max(0,Math.min(1,(now-start)/1400));state.routePrimary.forEach(o=>o.style.strokeEnd=p);if(p<1)requestAnimationFrame(tick)};requestAnimationFrame(tick)}}
   function setRouteProgress(t){const v=Math.max(0,Math.min(1,Number(t)||0));state.routePrimary.forEach(o=>o.style.strokeStart=v)}
   function setMapType(type){if(state.map)state.map.mapType=['standard','satellite','hybrid'].includes(type)?type:'standard'}
-  // Host sheet padding and native MapKit framing share the same CSS-pixel viewport.
-  function setBottomPadding(p){state.bottomPadding=Math.max(0,Number(p)||0);if(state.map)state.map.setPadding(new mapkit.Padding(0,0,state.bottomPadding,0),false)}
+  // Sheet layout reports obstruction only. Global padding would reposition the live map on close.
+  // Explicit setCamera/fitItems consume this value; sheet movement itself has no camera side effects.
+  function setBottomPadding(p){state.bottomPadding=Math.max(0,Number(p)||0)}
   // Frame search favourites too, without including unrelated saved locations in the camera fit.
   function fitItems(){if(!state.map)return;const items=state.routeOverlays.length?state.routeOverlays:state.browseAnnotations.concat((state.browseFavouriteIds||[]).map(id=>state.favouriteAnnotations.get(id)).filter(Boolean));if(items.length)state.map.showItems(items,{animate:true,padding:new mapkit.Padding(100,24,(state.bottomPadding||0)+32,24)})}
-  function setCamera(p){if(!state.map||!p)return;setBottomPadding(Number(p.bottomPadding)||state.bottomPadding||0);state.map.setCenterAnimated(new mapkit.Coordinate(p.latitude,p.longitude),!!p.animated);if(Number.isFinite(p.distance))state.map.setCameraDistanceAnimated(p.distance,!!p.animated);if(Number.isFinite(p.rotation))state.map.setRotationAnimated(p.rotation,!!p.animated)}
+  function setCamera(p){if(!state.map||!p)return;setBottomPadding(Number(p.bottomPadding)||state.bottomPadding||0);state.map.setPadding(new mapkit.Padding(0,0,state.bottomPadding,0),false);state.map.setCenterAnimated(new mapkit.Coordinate(p.latitude,p.longitude),!!p.animated);if(Number.isFinite(p.distance))state.map.setCameraDistanceAnimated(p.distance,!!p.animated);if(Number.isFinite(p.rotation))state.map.setRotationAnimated(p.rotation,!!p.animated)}
   function reportReady(){if(state.map)bridge()?.onReady()}
   function install(){viewport();const m=window.mapkit?.maps?.[0];if(!m){if(++state.attempts<900)requestAnimationFrame(install);else bridge()?.onError('Consumer map','Timed out waiting for maps.apple.com renderer');return}state.map=m;m.isScrollEnabled=true;m.isZoomEnabled=true;m.isRotationEnabled=true;m.showsCompass=mapkit.FeatureVisibility.Visible;m.addEventListener('select',e=>{if(Number.isInteger(e.overlay?.__consumerRouteIndex)){bridge()?.onRoute(e.overlay.__consumerRouteIndex);return}const a=e.annotation||m.selectedAnnotation;if(!a)return;const browse=state.browseAnnotations.includes(a)||state.favouriteAnnotations.get(a.__consumerId)===a;if(a!==state.pin){if(state.pinOwned)releasePin();state.pin=a;state.pinOwned=a===state.appPin}emitSelection(a,urlPlaceId(),30,state.pinOwned?'app-marker':(browse?'apple-browse-marker':'apple-place'))});m.addEventListener('region-change-start',startTracking);m.addEventListener('region-change-end',()=>{stopTracking();publishCamera()});const target=document.querySelector('#shell-map')||document.body;target.addEventListener('pointerdown',e=>{state.pointer={x:e.clientX,y:e.clientY,time:performance.now()};state.gestureSent=false},true);target.addEventListener('pointermove',e=>{if(!state.pointer)return;const d=Math.hypot(e.clientX-state.pointer.x,e.clientY-state.pointer.y);if(d>6&&!state.gestureSent){state.gestureSent=true;bridge()?.onGesture()}},true);target.addEventListener('pointerup',e=>{const p=state.pointer;state.pointer=null;if(!p)return;const d=Math.hypot(e.clientX-p.x,e.clientY-p.y);if(performance.now()-p.time>=500&&d<12){const c=m.convertPointOnPageToCoordinate(new DOMPoint(e.clientX,e.clientY));if(c)bridge()?.onLongPress(JSON.stringify({latitude:c.latitude,longitude:c.longitude}))}},true);bridge()?.onCamera(JSON.stringify({event:'controls',scroll:m.isScrollEnabled,zoom:m.isZoomEnabled,rotation:m.isRotationEnabled,compass:String(m.showsCompass)}));publishCamera();bridge()?.onReady()}
   addEventListener('resize',viewport);visualViewport?.addEventListener('resize',viewport);
