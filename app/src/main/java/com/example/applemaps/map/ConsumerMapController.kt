@@ -744,7 +744,25 @@ private val CONSUMER_NAV_SCRIPT = """
   function stopTracking(){state.tracking=false;if(state.trackRaf)cancelAnimationFrame(state.trackRaf);state.trackRaf=0;queue()}
   function publishCamera(){const c=state.map?.center;if(c)bridge()?.onCamera(JSON.stringify({latitude:c.latitude,longitude:c.longitude,distance:state.map.cameraDistance,rotation:state.map.rotation}))}
   function urlPlaceId(){try{return new URL(location.href).searchParams.get('place-id')||''}catch(_){return''}}
-  function emitSelection(a,initial,frames,source){const c=a?.coordinate;if(!c)return;const now=urlPlaceId();if(source==='app-marker'||source==='apple-browse-marker'||(now&&now!==initial)||frames<=0){bridge()?.onSelected(JSON.stringify({id:a.__consumerId||a.placeId||now||('coordinate:'+c.latitude+','+c.longitude),title:text(a.title)||'Marked Location',category:text(a.__consumerCategory)||text(a.pointOfInterestCategory)||text(a.subtitle)||'Apple place',latitude:c.latitude,longitude:c.longitude,source:source||'apple-place'}));return}requestAnimationFrame(()=>emitSelection(a,initial,frames-1,source))}
+  // Purpose: preserve Apple's actual POI identity so the native card can load its rich place record.
+  // Invocation: map select. Contract: annotation.id is authoritative; older MapKit can fetchPlace.
+  // Never reuse an unchanged URL ID from the previous selection; reject replies after deselection.
+  // Visual: selected business details/photos instead of a coordinate-only card. Verification: API/source,
+  // JavaScript syntax and live Apple place response; the updated Android click path still needs a build.
+  function emitSelection(a,initial,frames,source){
+    const c=a?.coordinate;if(!c||state.map?.selectedAnnotation!==a)return;
+    const ownId=text(a.__consumerId)||text(a.id)||text(a.placeId);
+    const now=urlPlaceId();const changedId=now&&now!==initial?now:'';
+    const publish=id=>{
+      if(state.map?.selectedAnnotation!==a)return;
+      bridge()?.onSelected(JSON.stringify({id:id||('coordinate:'+c.latitude+','+c.longitude),title:text(a.title)||'Marked Location',category:text(a.__consumerCategory)||text(a.pointOfInterestCategory)||text(a.subtitle)||'Apple place',latitude:c.latitude,longitude:c.longitude,source:source||'apple-place'}));
+    };
+    if(ownId||changedId){publish(ownId||changedId);return}
+    if(frames>0){requestAnimationFrame(()=>emitSelection(a,initial,frames-1,source));return}
+    if(typeof a.fetchPlace==='function'){
+      a.fetchPlace((error,p)=>{if(error)console.warn('Selected Apple place lookup failed');publish(text(p?.id))});
+    }else publish('');
+  }
   function sameCoordinate(a,p){const c=a?.coordinate;return !!c&&Math.abs(c.latitude-p.latitude)<1e-7&&Math.abs(c.longitude-p.longitude)<1e-7}
   function releasePin(){if(state.pinOwned&&state.pin&&state.map)state.map.removeAnnotation(state.pin);if(state.map?.selectedAnnotation===state.pin)state.map.selectedAnnotation=null;state.pin=null;state.appPin=null;state.pinOwned=false;state.pinData=null}
   function setPin(p){if(!state.map)return;state.pinData=p;if(p){const favourite=Array.from(state.favouriteAnnotations.values()).find(a=>sameCoordinate(a,p));if(favourite){if(state.pinOwned)releasePin();state.pin=favourite;state.pinOwned=false;return}}if(!p){releasePin();return}if(!sameCoordinate(state.pin,p)){if(typeof mapkit.MarkerAnnotation!=='function'){bridge()?.onError('Apple marker unavailable','Consumer map did not expose MarkerAnnotation');return}releasePin();state.pin=new mapkit.MarkerAnnotation(new mapkit.Coordinate(p.latitude,p.longitude),{title:p.title||'',color:p.color||'#ff3b30'});state.appPin=state.pin;state.pinOwned=true;state.map.addAnnotation(state.pin)}if(p.expanded)state.map.selectedAnnotation=state.pin;else if(state.map.selectedAnnotation===state.pin)state.map.selectedAnnotation=null}

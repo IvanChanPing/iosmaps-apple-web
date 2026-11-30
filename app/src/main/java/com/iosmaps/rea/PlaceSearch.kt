@@ -117,15 +117,21 @@ object PlaceSearch {
     fun pickSuggestion(s: PlaceSuggestion) { s.placeId?.let(::openPlaceId) ?: search(s.full) }
 
     /** Purpose: retrieve Apple's complete place object. Invocation: card worker/stop resolution.
-     * Contract: coordinate-only pins stay coordinate-only; no guessed identity or personal-key fallback.
-     * Force bypasses cache for explicit Retry. Verification: live Apple page and parser contract. */
+     * Contract: restore donor enrichment for named map selections even when the bridge has no Place ID.
+     * Only an explicit dropped Marked Location stays coordinate-only. The existing Apple client resolves
+     * name/coordinates on the worker; failures return null so the card offers Retry, never false Ready.
+     * Force bypasses cache for explicit Retry. Visual: rich business card after lookup.
+     * Verification: donor selection/repository chain and live Apple response; updated Android UI pending. */
     fun fetchDetails(id: String, force: Boolean = false): com.example.applemaps.map.Place? {
         if (!force) synchronized(richCache) { richCache[id] }?.let { return it }
         val point = applePlace(id)
-        if (point != null) return com.example.applemaps.map.Place(point.name, point.type ?: "Marked Location",
+        if (point?.name == "Marked Location") return com.example.applemaps.map.Place(point.name, point.type ?: "Marked Location",
             "", point.address.orEmpty(), point.lat, point.lon)
         return try {
-            com.example.applemaps.map.ApplePlaceClient.lookup("", 0.0, 0.0, id)?.also {
+            com.example.applemaps.map.ApplePlaceClient.lookup(
+                point?.name.orEmpty(), point?.lat ?: 0.0, point?.lon ?: 0.0,
+                if (point == null) id else null,
+            )?.also {
                 synchronized(richCache) { richCache[id] = it }
             }
         } catch (e: Exception) { DiagLog.post("Apple details failed ${e.javaClass.simpleName}"); null }
