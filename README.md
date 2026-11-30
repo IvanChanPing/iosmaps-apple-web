@@ -10,6 +10,14 @@ An iOS-styled Android map with Apple web browsing, Apple place information and V
 
 ## Build
 
+### Build on GitHub
+
+Open **Actions → Build APK → Run workflow**. The workflow compiles the APK, verifies its signature and package identity, and uploads the APK plus its SHA-256 checksum. Leave **Publish the APK as a GitHub release** enabled to create a downloadable release as well.
+
+The repository's encrypted `ANDROID_DEBUG_KEYSTORE_BASE64` Actions secret preserves the signing identity of the existing APKs. Forks must configure their own secret; the workflow stops rather than silently signing with a different key. Builds are manually triggered, not started by source pushes.
+
+### Build locally
+
 Use JDK 21 and Android SDK 36. The Gradle wrapper pins Gradle 9.4.1. Set `ANDROID_HOME` to your SDK directory.
 
 Fetch the external Vela runtime binaries before building:
