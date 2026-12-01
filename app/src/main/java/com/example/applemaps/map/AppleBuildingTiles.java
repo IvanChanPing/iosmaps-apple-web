@@ -24,7 +24,7 @@ import javax.crypto.spec.SecretKeySpec;
  * Maps-Auth-Token = base64 HMAC-SHA256(key = SHA-512("4cjLaD4jGRwlQ9U" + token), version)) and decodes them with the
  * native bldg142 decoder into a GPU triangle list for one z15 tile (vertex layout in apple_buildings_jni.cpp).
  * Called from the WebView network thread (ConsumerMapController.shouldInterceptRequest, path /__iosmaps/bldg/z/x/y).
- * Memory cache only (LRU, 96 decoded tiles). Errors are thrown to the caller, which logs them (DiagLog event=buildings_tile).
+ * Memory cache only (LRU, at most 96 decoded tiles and 64 MB). Errors reach the existing diagnostic caller.
  */
 final class AppleBuildingTiles {
     private static final String MANIFEST = "https://gspe35-ssl.ls.apple.com/geo_manifest/dynamic/config?application=geod&application_version=1&country_code=US&hardware=iPhone17,1&os=ios&os_build=24B156&os_version=27.2.1";
@@ -40,9 +40,9 @@ final class AppleBuildingTiles {
 
     private static String base, version, authorization;
     private static int generation;
-    private static final Map<String, byte[]> CACHE = new LinkedHashMap<String, byte[]>(128, 0.75f, true) {
-        @Override protected boolean removeEldestEntry(Map.Entry<String, byte[]> eldest) { return size() > 96; }
-    };
+    private static final long CACHE_BYTES = 64_000_000L;
+    private static long cachedBytes;
+    private static final Map<String, byte[]> CACHE = new LinkedHashMap<>(128, 0.75f, true);
 
     private AppleBuildingTiles() { }
 
@@ -64,8 +64,25 @@ final class AppleBuildingTiles {
         }
         byte[] mesh = decodeBuildings(new byte[][] { tile }, new double[] { 1, 0, 0 });
         if (mesh == null) mesh = new byte[0];
-        synchronized (CACHE) { CACHE.put(key, mesh); }
+        retain(key, mesh);
         return mesh;
+    }
+
+    /** Purpose: bound decoded mesh retention by bytes as well as tile count.
+     * Invocation: successful mesh preparation; callers still receive oversized uncached meshes.
+     * Contract: the same lock protects LRU order and byte accounting, including concurrent same-key loads.
+     * Verification: source checks; GitHub compilation and device memory acceptance pending. */
+    private static void retain(String key, byte[] mesh) {
+        synchronized (CACHE) {
+            if (mesh.length > CACHE_BYTES) return;
+            byte[] old = CACHE.put(key, mesh);
+            cachedBytes += mesh.length - (old == null ? 0L : old.length);
+            var entries = CACHE.entrySet().iterator();
+            while ((cachedBytes > CACHE_BYTES || CACHE.size() > 96) && entries.hasNext()) {
+                cachedBytes -= entries.next().getValue().length;
+                entries.remove();
+            }
+        }
     }
 
     private static synchronized String base() { return base; }

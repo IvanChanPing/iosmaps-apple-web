@@ -89,8 +89,8 @@ object MapChromeState {
     var zoomTick by mutableStateOf(0)
     var showRecenter by mutableStateOf(false)
     var showSearchHere by mutableStateOf(false)
-    /** 3D buildings layer on/off — the 2D/3D button's job (user 2026-11-29). */
-    var buildings by mutableStateOf(true)
+    /** Requested custom-building visibility; default off, toggled by the 2D/3D button. */
+    var buildings by mutableStateOf(false)
 
     var onCompassTap: () -> Unit = {}
     var onPitchTap: () -> Unit = {}

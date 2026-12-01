@@ -117,11 +117,22 @@ class MainActivity : ComponentActivity() {
         map.onRouteSelected = { index -> routeOrder.getOrNull(index)?.let(Directions::select) }
         MapChromeState.buildings = false; MapChromeState.tilt = 0f
         MapChromeState.onCompassTap = { map.centerOn(map.center(), rotation = 0.0) }
-        // 2D/3D: tilt the Apple web map through the patched renderer (ConsumerMapController.setPitch); angle/duration in LiveTune.
-        MapChromeState.onPitchTap = { map.setPitch(if (MapChromeState.buildings) 0.0 else LiveTune.pitchTiltDeg.toDouble(), LiveTune.pitchAnimMs) }
+        // Purpose/Invocation: the 2D/3D button toggles our custom buildings, starting off.
+        // Contract: update intent immediately so rapid taps reverse it; pitch reports cannot re-enable buildings.
+        // Visual: retain the existing tilt animation and button labels. Verification: source/parser checks; device pending.
+        MapChromeState.onPitchTap = {
+            val enabled = !MapChromeState.buildings
+            MapChromeState.buildings = enabled
+            map.setBuildings3DEnabled(enabled)
+            map.setPitch(if (enabled) LiveTune.pitchTiltDeg.toDouble() else 0.0, LiveTune.pitchAnimMs)
+        }
         map.onPitchChanged = { deg, patched ->
-            MapChromeState.buildings = deg > 1.0; MapChromeState.tilt = deg.toFloat() // label reads "2D" while tilted
-            if (!patched) explain("3D tilt isn't available: Apple's map renderer changed")
+            MapChromeState.tilt = deg.toFloat()
+            if (!patched) {
+                MapChromeState.buildings = false
+                map.setBuildings3DEnabled(false)
+                explain("3D tilt isn't available: Apple's map renderer changed")
+            }
         }
         MapChromeState.onRecenterTap = ::onLocationTap
         PlaceSearch.biasProvider = { map.center().let { it.latitude to it.longitude } }

@@ -63,5 +63,7 @@ dependencies {
     implementation("androidx.lifecycle:lifecycle-runtime-ktx:2.9.4")
     // Look Around (ported from applemaps-consumer-nav): Apple coverage tiles are protobuf; GroundMetadataTile is checked in as lite Java.
     implementation("com.google.protobuf:protobuf-javalite:3.22.3")
+    // R3dCodec uses the donor's XZ/LZMA implementation for phone-side Flyover decoding.
+    implementation("org.tukaani:xz:1.10")
     coreLibraryDesugaring("com.android.tools:desugar_jdk_libs:2.1.5")
 }

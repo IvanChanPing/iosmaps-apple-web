@@ -84,8 +84,8 @@ class ConsumerMapController(private val context: Context) : LocationListener {
     private var container: FrameLayout? = null
     private var webView: WebView? = null
     private var ready = false
-    private var disposed = false
-    private var resumed = false
+    @Volatile private var disposed = false
+    @Volatile private var resumed = false
     private var locationEnabled = false
     private var mapType = "standard"
     private var currentCenter = MapCoordinate(37.7749, -122.4194)
@@ -107,6 +107,10 @@ class ConsumerMapController(private val context: Context) : LocationListener {
     /** Tilt reports from the web map (degrees 0..70, patched = renderer tilt patch active). */
     var onPitchChanged: (Double, Boolean) -> Unit = { _, _ -> }
     private var desiredPitch = 0.0
+    private var desiredBuildings = false
+    private val flyoverStore = lazy { FlyoverWebTiles(context.applicationContext) }
+    /** A network/bridge callback racing destruction must not leave a newly initialized loader alive. */
+    private fun flyoverTiles(): FlyoverWebTiles = flyoverStore.value.also { if (disposed) it.close() }
     var onRouteSelected: (Int) -> Unit = {}
     private val navArrowDataUrl by lazy { drawableDataUrl(R.drawable.ic_nav_arrow) }
 
@@ -134,17 +138,21 @@ class ConsumerMapController(private val context: Context) : LocationListener {
     fun onResume() {
         resumed = true
         if (webView == null && container != null) recreateRenderer() else webView?.onResume()
+        call("setRenderingActive", "true")
         updateLocationSubscription()
     }
 
     fun onPause() {
         resumed = false
+        call("setRenderingActive", "false")
+        if (flyoverStore.isInitialized()) flyoverStore.value.pause()
         locationManager.removeUpdates(this)
         webView?.onPause()
     }
 
     fun destroy() {
         disposed = true
+        if (flyoverStore.isInitialized()) flyoverStore.value.close()
         main.removeCallbacksAndMessages(null)
         unbind()
         onCameraChanged = { _, _, _ -> }
@@ -303,8 +311,13 @@ class ConsumerMapController(private val context: Context) : LocationListener {
         DiagLog.log("CONSUMERMAP", "event=pitch_request", "deg=$desiredPitch", "ms=$animMs", "ready=${if (ready) 1 else 0}")
     }
 
+    /** Purpose: control our decoded building meshes, default off.
+     * Invocation: MainActivity's 2D/3D button; readiness replays the latest intent, including off.
+     * Contract: separate from camera pitch; JavaScript gates only our custom draw/fetch pass.
+     * Verification: Kotlin/JavaScript syntax and source checks; device behavior pending. */
     fun setBuildings3DEnabled(enabled: Boolean) {
-        DiagLog.log("CONSUMERMAP", "event=buildings_request", "enabled=${if (enabled) 1 else 0}", "supported=0")
+        desiredBuildings = enabled
+        call("setBuildings3DEnabled", enabled.toString())
     }
 
     fun setPin(
@@ -495,6 +508,8 @@ class ConsumerMapController(private val context: Context) : LocationListener {
 
     private fun syncDesiredState() {
         setMapType(mapType)
+        call("setRenderingActive", resumed.toString())
+        call("setBuildings3DEnabled", desiredBuildings.toString())
         call("setBottomPadding", desiredPadding.toString())
         call("setPin", desiredPin?.toString() ?: "null")
         call("setFavouritePlaces", desiredFavouritePlaces.toString())
@@ -535,6 +550,7 @@ class ConsumerMapController(private val context: Context) : LocationListener {
     private fun recreateRenderer() {
         main.post {
             if (disposed) return@post
+            if (flyoverStore.isInitialized()) flyoverStore.value.pause()
             ready = false
             rendererState.value = ConsumerRendererState.Loading
             webView?.let(::destroyWebView)
@@ -585,6 +601,7 @@ class ConsumerMapController(private val context: Context) : LocationListener {
             when {
                 TiltRendererPatch.isRenderer(request.url) -> TiltRendererPatch.response(request.url.toString(), request.requestHeaders)
                 request.url.host == "maps.apple.com" && request.url.path?.startsWith("/__iosmaps/bldg/") == true -> buildingTileResponse(request.url)
+                request.url.host == "maps.apple.com" && request.url.path?.startsWith("/__iosmaps/flyover/") == true -> flyoverTiles().response(request.url)
                 else -> null
             }
 
@@ -595,7 +612,7 @@ class ConsumerMapController(private val context: Context) : LocationListener {
         }
 
         override fun onPageFinished(view: WebView, url: String?) {
-            if (url?.let(Uri::parse)?.isAllowedConsumerPage() == true) view.evaluateJavascript(CONSUMER_NAV_SCRIPT, null)
+            if (url?.let(Uri::parse)?.isAllowedConsumerPage() == true) view.evaluateJavascript(FLYOVER_WEB_SCRIPT + "\n" + CONSUMER_NAV_SCRIPT, null)
         }
 
         override fun onReceivedError(view: WebView, request: WebResourceRequest, error: WebResourceError) {
@@ -633,6 +650,19 @@ class ConsumerMapController(private val context: Context) : LocationListener {
     }
 
     private inner class Bridge {
+        /** Purpose: deliver camera demand to the existing native Flyover source without UI-thread decoding.
+         * Invocation: JS visible/ancestor/preload plan; release diagnostics remain disabled.
+         * Contract: WebView bridge thread publishes only keys; requests and HEIC preparation stay on network threads.
+         * Verification: source/parser checks; GitHub build and real WebView acceptance pending. */
+        @JavascriptInterface fun onFlyoverPlan(raw: String) {
+            if (!disposed && resumed) flyoverTiles().updatePlan(raw)
+        }
+        @JavascriptInterface fun diagnosticsEnabled(): Boolean = BuildConfig.DEBUG
+        /** Clear only our geometry error after tile readiness or switching3D off; preserve base-renderer errors. */
+        @JavascriptInterface fun onGeometryReady() = main.post {
+            val error = rendererState.value as? ConsumerRendererState.Error
+            if (!disposed && ready && error?.title in setOf("3D imagery unavailable", "3D rendering unavailable")) rendererState.value = ConsumerRendererState.Ready
+        }
         // Purpose: readiness is idempotent for a live document. Repeated page-finished callbacks must
         // not replay an old camera target after a user pan/search close. A real load resets ready.
         // Verification: existing repeated-ready device logs and source checks; updated UI pending.
@@ -905,8 +935,14 @@ private val CONSUMER_NAV_SCRIPT = """
   function setRouteProgress(t){const v=Math.max(0,Math.min(1,Number(t)||0));state.routePrimary.forEach(o=>o.style.strokeStart=v)}
   // Tilt (2D/3D): mk-csr.js is patched natively by TiltRendererPatch (gL pitch override + ground-intersect tile coverage).
   // globalThis.__iosTiltPatch is set only when that patch applied; POSITIVE renderer pitch = horizon at the top (user phone screenshot 2026-12-01; negative was upside down).
-  state.pitch = 0; let tiltAnim = 0, nudgeFlip = false;
-  function nudge(){const m=state.map;if(!m)return;const d=m.cameraDistance;nudgeFlip=!nudgeFlip;m.setCameraDistanceAnimated(d*(nudgeFlip?1.00001:0.99999),false)}
+  state.pitch = 0; state.buildingsEnabled = false; state.renderingActive = true; let tiltAnim = 0, nudgeFlip = false, nudgeFrame = 0;
+  // Purpose: coalesce camera/tile invalidations into one pending repaint using the latest camera.
+  // Contract: on-demand only; uploads request another frame while work remains, pause cancels it.
+  // Verification: JS syntax and actual scheduler checks; device frame timing pending.
+  function nudge(){if(nudgeFrame||!state.map||!state.renderingActive)return;nudgeFrame=requestAnimationFrame(()=>{
+    nudgeFrame=0;const m=state.map;if(!m||!state.renderingActive)return;const d=m.cameraDistance;
+    nudgeFlip=!nudgeFlip;m.setCameraDistanceAnimated(d*(nudgeFlip?1.00001:0.99999),false);
+  })}
   function applyPitch(deg){state.pitch=Math.max(0,Math.min(70,deg));globalThis.__iosPitch=state.pitch>0.01?state.pitch*Math.PI/180:null;nudge()}
   function reportPitch(){bridge()?.onPitch(state.pitch,!!globalThis.__iosTiltPatch)}
   function setPitch(deg,ms){if(!globalThis.__iosTiltPatch){reportPitch();return}cancelAnimationFrame(tiltAnim);const from=state.pitch,to=Math.max(0,Math.min(70,Number(deg)||0)),dur=Math.max(0,Number(ms)||0),t0=performance.now();if(!dur){applyPitch(to);reportPitch();return}const step=now=>{const k=Math.min(1,(now-t0)/dur),e=1-Math.pow(1-k,3);applyPitch(from+(to-from)*e);if(k<1)tiltAnim=requestAnimationFrame(step);else reportPitch()};tiltAnim=requestAnimationFrame(step)}
@@ -926,8 +962,12 @@ private val CONSUMER_NAV_SCRIPT = """
   // renderer's VAO/buffer bindings are restored afterwards. Vertex = 12 B: int16 x,y (tile units*16384, y up), uint16 height dm,
   // u8 face, u8 0, u8 r,g,b, u8 0. Logs go to Android via bridge onBuildings (DiagLog event=buildings).
   const BZ = 15, BN = 1 << BZ;
-  const BL = {gl:null, prog:null, loc:null, tiles:new Map(), order:[], queue:[], pending:new Set(), failed:new Map(), layer:null, drawn:-1, loaded:0, err:0};
-  function bReport(msg){try{bridge()?.onBuildings(String(msg).slice(0,300))}catch(e){}}
+  const BL = {gl:null, prog:null, loc:null, tiles:new Map(), order:[], queue:[], pending:new Map(), failed:new Map(), layer:null, drawn:-1, loaded:0, err:0, upload:null, bytes:0, readyBytes:0, wanted:new Set(), mode:null};
+  const FL = new IosFlyoverRenderer({requestFrame:nudge,plan:keys=>bridge()?.onFlyoverPlan(JSON.stringify(keys)),
+    debug:!!bridge()?.diagnosticsEnabled(),report:message=>bReport('flyover '+message),
+    error:message=>{if(FL.lastError!==message){FL.lastError=message;bReport(message);if(!FL.drawList().length)bridge()?.onError('3D imagery unavailable','Check your connection or reload the map.')}},
+    recovered:()=>{if(FL.lastError){FL.lastError='';bridge()?.onGeometryReady()}}});
+  function bReport(msg){if(!FL.env.debug)return;try{bridge()?.onBuildings(String(msg).slice(0,300))}catch(e){}}
   function bMul(a,b){const o=new Array(16);for(let i=0;i<4;i++)for(let j=0;j<4;j++){let s=0;for(let k=0;k<4;k++)s+=a[k*4+j]*b[i*4+k];o[i*4+j]=s}return o}
   function bT(x,y,z){return [1,0,0,0, 0,1,0,0, 0,0,1,0, x,y,z,1]}
   function bRX(a){const c=Math.cos(a),s=Math.sin(a);return [1,0,0,0, 0,c,s,0, 0,-s,c,0, 0,0,0,1]}
@@ -944,45 +984,102 @@ private val CONSUMER_NAV_SCRIPT = """
     BL.prog=p;BL.loc={vp:gl.getUniformLocation(p,'uVP'),off:gl.getUniformLocation(p,'uOff'),tile:gl.getUniformLocation(p,'uTile'),z:gl.getUniformLocation(p,'uZ')};
     bReport('layer gl ready');
   }
-  function bRemoved(gl){for(const t of BL.tiles.values()){if(t.vao)gl.deleteVertexArray(t.vao);if(t.vbo)gl.deleteBuffer(t.vbo)}BL.tiles.clear();BL.order=[];BL.queue=[];if(BL.prog)gl.deleteProgram(BL.prog);BL.prog=null;BL.gl=null}
+  function bStop(gl){for(const p of BL.pending.values())p.abort();BL.pending.clear();BL.queue=[];BL.readyBytes=0;
+    if(BL.upload){if(BL.upload.vao)gl.deleteVertexArray(BL.upload.vao);if(BL.upload.vbo)gl.deleteBuffer(BL.upload.vbo);BL.upload=null;}}
+  function bRemoved(gl){bStop(gl);FL.release(gl);for(const t of BL.tiles.values()){if(t.vao)gl.deleteVertexArray(t.vao);if(t.vbo)gl.deleteBuffer(t.vbo)}BL.tiles.clear();BL.order=[];BL.bytes=0;if(BL.prog)gl.deleteProgram(BL.prog);BL.prog=null;BL.gl=null}
   function bFetch(x,y,key){
-    if(BL.pending.has(key)||BL.pending.size>=6)return;const f=BL.failed.get(key);if(f&&performance.now()-f<30000)return;BL.pending.add(key);
-    fetch('/__iosmaps/bldg/'+BZ+'/'+x+'/'+y).then(r=>{if(!r.ok)throw new Error('HTTP '+r.status);return r.arrayBuffer()})
-      .then(buf=>{BL.pending.delete(key);BL.queue.push({key,buf});nudge()})
-      .catch(e=>{BL.pending.delete(key);BL.failed.set(key,performance.now());bReport('tile '+key+' fail '+(e&&e.message))})}
+    if(BL.pending.has(key)||BL.pending.size>=6)return;const f=BL.failed.get(key);if(f&&performance.now()-f<30000)return;
+    const controller=new AbortController();BL.pending.set(key,controller);
+    fetch('/__iosmaps/bldg/'+BZ+'/'+x+'/'+y,{signal:controller.signal}).then(r=>{if(!r.ok)throw new Error('HTTP '+r.status);return r.arrayBuffer()})
+      .then(buf=>{if(controller.signal.aborted||BL.pending.get(key)!==controller)return;
+        if(!BL.wanted.has(key)){BL.pending.delete(key);return;}
+        if(buf.byteLength%12||BL.readyBytes+buf.byteLength>64000000)throw new Error('Building preparation budget or vertex layout');
+        BL.readyBytes+=buf.byteLength;BL.queue.push({key,buf,controller,offset:0,vao:null,vbo:null,count:buf.byteLength/12});nudge()})
+      .catch(e=>{if(BL.pending.get(key)===controller)BL.pending.delete(key);if(e.name!=='AbortError'){BL.failed.set(key,performance.now());bReport('tile '+key+' fail '+(e&&e.message))}})}
+  // Purpose: share the Flyover time/byte policy without draining the whole building queue in one frame.
+  // Invocation: standard-map custom render pass. Contract: publish a tile only after its complete VBO upload;
+  // obsolete work is released, current-view GPU tiles survive eviction; ready bytes stay under64MB,
+  // active GPU bytes under the shared400MB ceiling. Mode changes release the inactive GPU cache.
+  // Verification: production JS parser and real-data rendering checks; phone frame pacing pending.
   function bUpload(gl){
-    while(BL.queue.length){const {key,buf}=BL.queue.shift();const count=Math.floor(buf.byteLength/12);let vao=null,vbo=null;
-      if(count){vao=gl.createVertexArray();gl.bindVertexArray(vao);vbo=gl.createBuffer();gl.bindBuffer(gl.ARRAY_BUFFER,vbo);gl.bufferData(gl.ARRAY_BUFFER,buf,gl.STATIC_DRAW);
+    const start=performance.now();let bytes=0,blocked=false;const limit=IosFlyoverRenderer.limits;
+    while((BL.upload||BL.queue.length)&&performance.now()-start<limit.uploadMs&&bytes<limit.uploadBytes){
+      const job=BL.upload||(BL.upload=BL.queue.shift()),{key,buf,count}=job;
+      if(!BL.wanted.has(key)||job.controller.signal.aborted){if(job.vao)gl.deleteVertexArray(job.vao);if(job.vbo)gl.deleteBuffer(job.vbo);BL.readyBytes-=buf.byteLength;BL.pending.delete(key);BL.upload=null;continue;}
+      if(!job.vbo&&count){
+        for(const old of BL.order.slice()){if(BL.bytes+buf.byteLength<=limit.gpu&&BL.tiles.size<64)break;if(BL.wanted.has(old))continue;
+          const t=BL.tiles.get(old);if(t){gl.deleteVertexArray(t.vao);gl.deleteBuffer(t.vbo);BL.bytes-=t.bytes;BL.tiles.delete(old);}BL.order=BL.order.filter(k=>k!==old);}
+        if(BL.bytes+buf.byteLength>limit.gpu){bReport('building GPU budget retains visible tiles');blocked=true;break;}
+        job.vao=gl.createVertexArray();gl.bindVertexArray(job.vao);job.vbo=gl.createBuffer();gl.bindBuffer(gl.ARRAY_BUFFER,job.vbo);gl.bufferData(gl.ARRAY_BUFFER,buf.byteLength,gl.STATIC_DRAW);
         gl.enableVertexAttribArray(0);gl.vertexAttribPointer(0,2,gl.SHORT,false,12,0);gl.enableVertexAttribArray(1);gl.vertexAttribPointer(1,1,gl.UNSIGNED_SHORT,false,12,4);
         gl.enableVertexAttribArray(2);gl.vertexAttribPointer(2,3,gl.UNSIGNED_BYTE,true,12,8)}
-      BL.tiles.set(key,{vao,vbo,count});BL.order.push(key);BL.loaded++;if(BL.loaded<=3||BL.loaded%10===0)bReport('tile '+key+' verts='+count+' loaded='+BL.loaded);
-      while(BL.order.length>64){const old=BL.order.shift();const o=BL.tiles.get(old);if(o){if(o.vao)gl.deleteVertexArray(o.vao);if(o.vbo)gl.deleteBuffer(o.vbo)}BL.tiles.delete(old)}}}
-  function bRender(gl,c){
+      if(count){const length=Math.min(Math.floor(limit.chunk/12)*12,buf.byteLength-job.offset,limit.uploadBytes-bytes);
+        gl.bindBuffer(gl.ARRAY_BUFFER,job.vbo);gl.bufferSubData(gl.ARRAY_BUFFER,job.offset,new Uint8Array(buf,job.offset,length));job.offset+=length;bytes+=length;}
+      if(job.offset===buf.byteLength){BL.tiles.set(key,{vao:job.vao,vbo:job.vbo,count,bytes:buf.byteLength});BL.bytes+=buf.byteLength;BL.order.push(key);
+        BL.readyBytes-=buf.byteLength;BL.pending.delete(key);BL.upload=null;BL.loaded++;}
+    }
+    if(!blocked&&(BL.upload||BL.queue.length))nudge();
+  }
+  // Purpose: one camera transform for both custom geometry modes, supplied by the actual map render callback.
+  // Contract: bounds origin is left/bottom in north-down map units; geometry uses north-up local coordinates.
+  // Verification: same matrix convention already measured against the map renderer; new port UI pending.
+  function geometryFrame(gl,c){
+    const b=c&&c.bounds;if(!b||!b.size||!b.origin)return null;const H=b.size.height;if(!(H>0))return null;
+    const cx=b.origin.x+b.size.width/2,cy=b.origin.y-H/2,cyUp=1-cy,d=H*0.5/Math.tan(c.fovy/2);
+    const vp=bMul(bPersp(c.fovy,c.aspect,0.15*d,Math.max(2.3*d,600/40075017)),bMul(bMul(bT(0,0,-d),bRX(-c.pitch)),bRZ(c.rotation)));
+    return {cx,cy,cyUp,distance:d,heightWorld:H,widthWorld:b.size.width,near:0.15*d,vp,pitch:c.pitch,rotation:c.rotation,width:gl.drawingBufferWidth,height:gl.drawingBufferHeight};
+  }
+  // Purpose/Visual: standard3D uses solid buildings; satellite/hybrid3D uses textured Flyover plus splats.
+  // Invocation: one shared custom pass below Icons/Labels. Contract: default-off/2D/pause do no uploads or draws;
+  // restore foreign GL bindings/state and clear our depth before later icons, preserving their visibility.
+  // Verification: source/syntax and real-tile checks; Android UI and performance acceptance pending.
+  function bRender(gl,c,now){
+    const enabled=state.renderingActive&&state.buildingsEnabled&&state.pitch>1;
+    const satellite=state.map?.mapType==='satellite'||state.map?.mapType==='hybrid';
+    FL.setActive(enabled&&satellite);
+    if(!enabled||satellite)bStop(gl);
     if(!BL.prog)return;
-    const vao0=gl.getParameter(gl.VERTEX_ARRAY_BINDING),buf0=gl.getParameter(gl.ARRAY_BUFFER_BINDING);
+    const saved=IosFlyoverRenderer.saveState(gl);let drew=false;
     try{
-      bUpload(gl);
-      const b=c&&c.bounds;if(!b||!b.size||!b.origin)return;const H=b.size.height;if(!(H>0)||H>4/BN)return;  // zoomed out past ~z15: Apple shows no 3D
-      const cx=b.origin.x+b.size.width/2,cy=b.origin.y-H/2,cyUp=1-cy,d=H*0.5/Math.tan(c.fovy/2);  // bounds = unpitched canvas rect: origin = left, BOTTOM edge (y from north)
-      const VP=bMul(bPersp(c.fovy,c.aspect,0.15*d,Math.max(2.3*d,600/40075017)),bMul(bMul(bT(0,0,-d),bRX(-c.pitch)),bRZ(c.rotation)));
-      const reach=Math.min(2.3*d+Math.hypot(b.size.width,H)/2,3/BN),r=Math.ceil(reach*BN),tx=Math.floor(cx*BN),ty=Math.floor(cy*BN);
+      const mode=satellite?'flyover':'buildings';
+      if(BL.mode!==mode){
+        if(satellite){for(const t of BL.tiles.values()){gl.deleteVertexArray(t.vao);gl.deleteBuffer(t.vbo);}BL.tiles.clear();BL.order=[];BL.bytes=0;}
+        else FL.release(gl);
+        BL.mode=mode;
+      }
+      FL.collect(gl);if(!enabled)return;
+      const frame=geometryFrame(gl,c);if(!frame)return;
+      if(satellite){drew=true;FL.render(gl,frame,Number.isFinite(now)?now:performance.now());return;}
+      const {cx,cy,cyUp,distance:d,heightWorld:H,vp:VP}=frame;if(H>4/BN)return;
+      const reach=Math.min(2.3*d+Math.hypot(frame.widthWorld,H)/2,3/BN),r=Math.ceil(reach*BN),tx=Math.floor(cx*BN),ty=Math.floor(cy*BN);
+      BL.wanted=new Set();for(let dy=-r;dy<=r;dy++)for(let dx=-r;dx<=r;dx++){const y=ty+dy;if(y>=0&&y<BN)BL.wanted.add(((tx+dx)%BN+BN)%BN+'/'+y);}
+      for(const key of BL.failed.keys())if(!BL.wanted.has(key))BL.failed.delete(key);
+      bUpload(gl);drew=true;
       const lat=Math.atan(Math.sinh(Math.PI*(1-2*cy)));
       gl.useProgram(BL.prog);gl.uniformMatrix4fv(BL.loc.vp,false,new Float32Array(VP));gl.uniform1f(BL.loc.tile,1/BN);gl.uniform1f(BL.loc.z,1/(40075016.686*Math.cos(lat)));
-      gl.enable(gl.DEPTH_TEST);gl.depthFunc(gl.LEQUAL);gl.depthMask(true);gl.clear(gl.DEPTH_BUFFER_BIT);gl.disable(gl.CULL_FACE);
+      gl.enable(gl.DEPTH_TEST);gl.depthFunc(gl.LEQUAL);gl.depthMask(true);gl.clearDepth(1);gl.clear(gl.DEPTH_BUFFER_BIT);gl.disable(gl.CULL_FACE);gl.disable(gl.BLEND);
       let drawn=0;
       for(let dy=-r;dy<=r;dy++)for(let dx=-r;dx<=r;dx++){const x=tx+dx,y=ty+dy;if(y<0||y>=BN)continue;const xx=((x%BN)+BN)%BN,key=xx+'/'+y,t=BL.tiles.get(key);
         if(!t){bFetch(xx,y,key);continue}if(!t.count)continue;
         gl.uniform2f(BL.loc.off,x/BN-cx,(1-(y+1)/BN)-cyUp);gl.bindVertexArray(t.vao);gl.drawArrays(gl.TRIANGLES,0,t.count);drawn++}
       gl.disable(gl.DEPTH_TEST);
       if(drawn!==BL.drawn){BL.drawn=drawn;bReport('drawn tiles='+drawn+' r='+r+' pitch='+(c.pitch*180/Math.PI).toFixed(1))}
-    }catch(e){if(BL.err++<3)bReport('render error '+(e&&e.message))}
-    finally{gl.bindVertexArray(vao0);gl.bindBuffer(gl.ARRAY_BUFFER,buf0);gl.useProgram(null)}
+    }catch(e){if(BL.err++<3){bReport('render error '+(e&&e.message));bridge()?.onError('3D rendering unavailable',String(e&&e.message||e))}}
+    finally{IosFlyoverRenderer.restoreState(gl,saved,drew)}
   }
   function installBuildings(m){
     if(BL.layer)return;if(!window.mapkit||!mapkit.WebGLLayer||!mapkit.MapLayer){bReport('no WebGLLayer api');return}
     try{BL.layer=new mapkit.WebGLLayer({added:bAdded,removed:bRemoved,render:bRender},{});m.addLayerAbove(BL.layer,mapkit.MapLayer.Buildings);bReport('layer added')}
     catch(e){BL.layer=null;bReport('layer fail '+(e&&e.message))}
   }
+  // Purpose/Invocation: button bridge switches our pass and redraws immediately, even while pitch animates.
+  // Contract: no layer deletion/recreation; only the latest Boolean intent controls bRender.
+  // Verification: source/parser checks; Android UI pending.
+  function setBuildings3DEnabled(enabled){state.buildingsEnabled=!!enabled;if(!enabled){FL.lastError='';bridge()?.onGeometryReady()}nudge()}
+  // Purpose/Invocation: Activity pause/resume stops queued work and restarts from the latest camera.
+  // Contract: no catch-up frame queue; completed GPU/native cache entries remain reusable.
+  // Verification: lifecycle/source checks; device background/resume acceptance pending.
+  function setRenderingActive(active){state.renderingActive=!!active;if(!active){cancelAnimationFrame(nudgeFrame);nudgeFrame=0;FL.setActive(false)}else nudge()}
   function setMapType(type){if(state.map)state.map.mapType=['standard','satellite','hybrid'].includes(type)?type:'standard'}
   // Sheet layout reports obstruction only. Global padding would reposition the live map on close.
   // Explicit setCamera/fitItems consume this value; sheet movement itself has no camera side effects.
@@ -993,7 +1090,7 @@ private val CONSUMER_NAV_SCRIPT = """
   function reportReady(){if(state.map)bridge()?.onReady()}
   function install(){viewport();const m=window.mapkit?.maps?.[0];if(!m){if(++state.attempts<900)requestAnimationFrame(install);else bridge()?.onError('Consumer map','Timed out waiting for maps.apple.com renderer');return}state.map=m;installBuildings(m);m.isScrollEnabled=true;m.isZoomEnabled=true;m.isRotationEnabled=true;m.showsCompass=mapkit.FeatureVisibility.Visible;m.addEventListener('select',e=>{if(Number.isInteger(e.overlay?.__consumerRouteIndex)){bridge()?.onRoute(e.overlay.__consumerRouteIndex);return}const a=e.annotation||m.selectedAnnotation;if(!a)return;const browse=state.browseAnnotations.includes(a)||state.favouriteAnnotations.get(a.__consumerId)===a;if(a!==state.pin){if(state.pinOwned)releasePin();state.pin=a;state.pinOwned=a===state.appPin}emitSelection(a,urlPlaceId(),30,state.pinOwned?'app-marker':(browse?'apple-browse-marker':'apple-place'))});m.addEventListener('region-change-start',startTracking);m.addEventListener('region-change-end',()=>{stopTracking();publishCamera()});const target=document.querySelector('#shell-map')||document.body;target.addEventListener('pointerdown',e=>{state.pointer={x:e.clientX,y:e.clientY,time:performance.now()};state.gestureSent=false},true);target.addEventListener('pointermove',e=>{if(!state.pointer)return;const d=Math.hypot(e.clientX-state.pointer.x,e.clientY-state.pointer.y);if(d>6&&!state.gestureSent){state.gestureSent=true;bridge()?.onGesture()}},true);target.addEventListener('pointerup',e=>{const p=state.pointer;state.pointer=null;if(!p)return;const d=Math.hypot(e.clientX-p.x,e.clientY-p.y);if(performance.now()-p.time>=500&&d<12){const c=m.convertPointOnPageToCoordinate(new DOMPoint(e.clientX,e.clientY));if(c)bridge()?.onLongPress(JSON.stringify({latitude:c.latitude,longitude:c.longitude}))}},true);bridge()?.onCamera(JSON.stringify({event:'controls',scroll:m.isScrollEnabled,zoom:m.isZoomEnabled,rotation:m.isRotationEnabled,compass:String(m.showsCompass)}));publishCamera();bridge()?.onReady()}
   addEventListener('resize',viewport);visualViewport?.addEventListener('resize',viewport);
-  window.__consumerNavAdapter={setPin,setBrowsePlaces,setFavouritePlaces,setUserLocation,setNavigationPose,setNavigationManeuver,clearNavigation,setRoutes,clearRoutes,setRouteProgress,setMapType,setPitch,setCamera,setBottomPadding,fitItems,reportReady};
+  window.__consumerNavAdapter={setPin,setBrowsePlaces,setFavouritePlaces,setUserLocation,setNavigationPose,setNavigationManeuver,clearNavigation,setRoutes,clearRoutes,setRouteProgress,setMapType,setPitch,setBuildings3DEnabled,setRenderingActive,setCamera,setBottomPadding,fitItems,reportReady};
   install();
 })()
 """.trimIndent()
