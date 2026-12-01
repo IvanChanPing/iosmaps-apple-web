@@ -32,10 +32,6 @@ val verifyVelaSource by tasks.registering(Exec::class) {
 // intentionally MODIFIED GPLv3 fork (nav redesign), so the "identical to upstream" checksum
 // check no longer applies. Task left defined but no longer wired to preBuild.
 // tasks.named("preBuild").configure { dependsOn(verifyVelaSource) }
-tasks.configureEach {
-    // AGP 9.2's lint analyzer crashes on the unchanged pinned Vela Kotlin sources.
-    if (name.startsWith("lintAnalyze")) enabled = false
-}
 
 val relocateOsmandProtobuf by tasks.registering(RelocateOsmandProtobuf::class) {
     inputJar.set(layout.projectDirectory.file("libs/osmand-java.jar"))

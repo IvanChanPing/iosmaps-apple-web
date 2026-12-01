@@ -37,11 +37,6 @@ android {
     packaging.resources.excludes += "/META-INF/{AL2.0,LGPL2.1}"
 }
 
-tasks.configureEach {
-    // AGP 9.2's lint analyzer crashes on the unchanged pinned Vela Kotlin sources.
-    if (name.startsWith("lintAnalyze")) enabled = false
-}
-
 dependencies {
     api(project(":vela-core"))
     implementation(files("libs/sherpa-onnx-1.13.3.aar"))

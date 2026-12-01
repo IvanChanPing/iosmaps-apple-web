@@ -26,6 +26,17 @@ android {
     ndkVersion = "27.0.12077973"
     externalNativeBuild { cmake { path = file("src/main/cpp/CMakeLists.txt"); version = "3.22.1" } }
     buildFeatures { compose = true; buildConfig = true }
+    // Purpose: consume bundled library Baseline Profiles in an installable non-debuggable APK.
+    // Invocation: :app:assembleRelease; ProfileInstaller 1.4.1 comes from vela-app-runtime.
+    // Contract: retain the existing signing identity and donor's no-shrinking policy.
+    // Verification: source port only; release lint/build and assets/dexopt/baseline.prof remain acceptance gates.
+    buildTypes {
+        getByName("release") {
+            isDebuggable = false
+            isMinifyEnabled = false
+            signingConfig = signingConfigs.getByName("debug")
+        }
+    }
     compileOptions {
         isCoreLibraryDesugaringEnabled = true
         sourceCompatibility = JavaVersion.VERSION_17
