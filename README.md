@@ -1,6 +1,6 @@
-# iOS Web for Android
+# iOS map for Android
 
-iOS Web brings Apple Maps to Android with standard, satellite and hybrid map views.
+iOS brings Apple Maps to Android
 
 Search for places, browse photos, check opening hours and ratings, and save your favourite spots as stars on the map. Open photos in a full-screen viewer with swipe and pinch-to-zoom controls.
 
