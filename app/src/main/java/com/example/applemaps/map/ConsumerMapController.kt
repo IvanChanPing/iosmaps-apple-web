@@ -320,16 +320,22 @@ class ConsumerMapController(private val context: Context) : LocationListener {
         call("setBuildings3DEnabled", enabled.toString())
     }
 
+    /** Purpose: synchronize card selection without replacing Apple's category annotation.
+     * Invocation: MainActivity place selection/clear; readiness replays the same identity.
+     * Contract: placeId distinguishes POIs from dropped coordinates, even after detail coordinates change.
+     * Visual: retain category glyph/color; only dropped coordinates use red. Verification: source checks; UI pending. */
     fun setPin(
         coordinate: MapCoordinate?,
         showBalloon: Boolean,
         tint: Color,
         @Suppress("UNUSED_PARAMETER") face: ImageBitmap?,
         label: String,
+        placeId: String? = null,
     ) {
         desiredPin = coordinate?.let {
             JSONObject()
-                .put("id", "app-pin:${it.latitude},${it.longitude}")
+                .put("id", placeId ?: "app-pin:${it.latitude},${it.longitude}")
+                .put("isPlace", placeId != null)
                 .put("title", label.take(160))
                 .put("category", if (face == null) "Marked Location" else "Selected place")
                 .put("latitude", it.latitude)
@@ -897,6 +903,7 @@ private val CONSUMER_NAV_SCRIPT = """
     const now=urlPlaceId();const changedId=now&&now!==initial?now:'';
     const publish=id=>{
       if(state.map?.selectedAnnotation!==a)return;
+      if(id)a.__consumerId=id;
       bridge()?.onSelected(JSON.stringify({id:id||('coordinate:'+c.latitude+','+c.longitude),title:text(a.title)||'Marked Location',category:text(a.__consumerCategory)||text(a.pointOfInterestCategory)||text(a.subtitle)||'Apple place',latitude:c.latitude,longitude:c.longitude,source:source||'apple-place'}));
     };
     if(ownId||changedId){publish(ownId||changedId);return}
@@ -907,9 +914,31 @@ private val CONSUMER_NAV_SCRIPT = """
   }
   function sameCoordinate(a,p){const c=a?.coordinate;return !!c&&Math.abs(c.latitude-p.latitude)<1e-7&&Math.abs(c.longitude-p.longitude)<1e-7}
   function releasePin(){if(state.pinOwned&&state.pin&&state.map)state.map.removeAnnotation(state.pin);if(state.map?.selectedAnnotation===state.pin)state.map.selectedAnnotation=null;state.pin=null;state.appPin=null;state.pinOwned=false;state.pinData=null}
-  function setPin(p){if(!state.map)return;state.pinData=p;if(p){const favourite=Array.from(state.favouriteAnnotations.values()).find(a=>sameCoordinate(a,p));if(favourite){if(state.pinOwned)releasePin();state.pin=favourite;state.pinOwned=false;return}}if(!p){releasePin();return}if(!sameCoordinate(state.pin,p)){if(typeof mapkit.MarkerAnnotation!=='function'){bridge()?.onError('Apple marker unavailable','Consumer map did not expose MarkerAnnotation');return}releasePin();state.pin=new mapkit.MarkerAnnotation(new mapkit.Coordinate(p.latitude,p.longitude),{title:p.title||'',color:p.color||'#ff3b30'});state.appPin=state.pin;state.pinOwned=true;state.map.addAnnotation(state.pin)}if(p.expanded)state.map.selectedAnnotation=state.pin;else if(state.map.selectedAnnotation===state.pin)state.map.selectedAnnotation=null}
+  // Purpose/Invocation: native card echo reuses the already selected category/favourite/search annotation.
+  // Contract: identity outranks detail coordinates; do not deselect/recreate a POI during enrichment.
+  // Visual: preserve its icon and expansion; red is only for a dropped location. Verification: source checks; UI pending.
+  function samePlace(a,p){return !!a&&!!p&&(text(a.__consumerId)||text(a.id)||text(a.placeId))===text(p.id)}
+  function setPin(p){
+    if(!state.map)return;
+    if(!p){releasePin();return}
+    if(p.isPlace){
+      const current=state.map.selectedAnnotation;
+      const existing=(samePlace(current,p)||(!state.pinOwned&&current===state.pin&&sameCoordinate(current,p)))?current:
+        [...state.favouriteAnnotations.values(),...state.browseAnnotations].find(a=>samePlace(a,p));
+      if(existing){if(state.pinOwned&&state.pin!==existing)releasePin();state.pin=existing;state.pinOwned=existing===state.appPin;state.pinData=p;if(state.map.selectedAnnotation!==existing)state.map.selectedAnnotation=existing;return}
+    }
+    if(!samePlace(state.pin,p)||!sameCoordinate(state.pin,p)){
+      if(typeof mapkit.MarkerAnnotation!=='function'){bridge()?.onError('Apple marker unavailable','Consumer map did not expose MarkerAnnotation');return}
+      releasePin();state.pin=new mapkit.MarkerAnnotation(new mapkit.Coordinate(p.latitude,p.longitude),{title:p.title||'',color:p.isPlace?'#007aff':(p.color||'#ff3b30')});
+      state.pin.__consumerId=p.id;state.appPin=state.pin;state.pinOwned=true;state.map.addAnnotation(state.pin);
+    }
+    state.pinData=p;
+    if(p.expanded){if(state.map.selectedAnnotation!==state.pin)state.map.selectedAnnotation=state.pin}
+    else if(state.map.selectedAnnotation===state.pin)state.map.selectedAnnotation=null;
+  }
   function clearBrowsePlaces(){if(!state.map){state.browseAnnotations=[];return}state.browseAnnotations.forEach(a=>{if(state.map.selectedAnnotation===a)state.map.selectedAnnotation=null;state.map.removeAnnotation(a);if(state.pin===a)state.pin=null});state.browseAnnotations=[]}
-  function setBrowsePlaces(items){clearBrowsePlaces();state.browseFavouriteIds=Array.isArray(items)?items.map(p=>text(p.id)):[];if(!state.map||!Array.isArray(items)||typeof mapkit.MarkerAnnotation!=='function')return;items.filter(p=>!state.favouriteAnnotations.has(text(p.id))).slice(0,20).forEach(p=>{if(!Number.isFinite(p.latitude)||!Number.isFinite(p.longitude))return;const a=new mapkit.MarkerAnnotation(new mapkit.Coordinate(p.latitude,p.longitude),{title:text(p.title),subtitle:text(p.category),color:'#007aff',glyphText:'•'});a.__consumerId=text(p.id);a.__consumerCategory=text(p.category);state.browseAnnotations.push(a);state.map.addAnnotation(a)})}
+  // A selected POI detail response is not a new search; keep its annotation alive through the card update.
+  function setBrowsePlaces(items){if(Array.isArray(items)&&items.length===1&&samePlace(state.map?.selectedAnnotation,items[0]))return;clearBrowsePlaces();state.browseFavouriteIds=Array.isArray(items)?items.map(p=>text(p.id)):[];if(!state.map||!Array.isArray(items)||typeof mapkit.MarkerAnnotation!=='function')return;items.filter(p=>!state.favouriteAnnotations.has(text(p.id))).slice(0,20).forEach(p=>{if(!Number.isFinite(p.latitude)||!Number.isFinite(p.longitude))return;const a=new mapkit.MarkerAnnotation(new mapkit.Coordinate(p.latitude,p.longitude),{title:text(p.title),subtitle:text(p.category),color:'#007aff',glyphText:'•'});a.__consumerId=text(p.id);a.__consumerCategory=text(p.category);state.browseAnnotations.push(a);state.map.addAnnotation(a)})}
   // Favourites own their annotations independently; removing search or a selected pin cannot delete a star.
   function setFavouritePlaces(items){
     if(!state.map||!Array.isArray(items))return;

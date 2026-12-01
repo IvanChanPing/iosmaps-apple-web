@@ -4,6 +4,8 @@
 
 - 2026-12-01 20:51 Add satellite/hybrid Flyover mesh and splats with bounded streaming/cache/upload work; preserve standard building mode, default-off toggle and release logging off. Source/shader checks passed; Android CI and device acceptance pending.
 
+- 2026-12-01 21:05 Preserve native place annotation identity during card selection; reuse existing POIs and reserve red fallback for explicit coordinate pins. Source syntax checked; GitHub build and real UI pending.
+
 ## 2026-12-01 17:44 UTC — Restore successful debug build configuration
 
 - Restore the workflow and three Gradle files exactly to commit `9089f25`, the previously successful debug configuration.

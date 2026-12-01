@@ -145,7 +145,12 @@ class MainActivity : ComponentActivity() {
         PlaceSearch.onPlaceSelected = { place ->
             val coordinate = MapCoordinate(place.lat, place.lon)
             map.centerOn(coordinate, zoom = 16.0)
-            map.setPin(coordinate, false, Color.Red, null, place.name)
+            // Purpose/Invocation: card selection retains the map's category marker by place identity.
+            // Contract: only an explicit coordinate-only Marked Location uses the red dropped pin.
+            // Visual: no red intermediate marker for a business. Verification: source checks; UI pending.
+            val dropped = place.id.startsWith("apple:") && place.name == "Marked Location"
+            map.setPin(coordinate, !dropped, if (dropped) Color.Red else Color(0xFF007AFF), null,
+                place.name, placeId = if (dropped) null else place.id)
             locationState = LocationState.Off
         }
         Directions.onRoutesChanged = ::drawRoutes
