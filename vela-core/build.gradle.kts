@@ -17,8 +17,6 @@ android {
         targetCompatibility = JavaVersion.VERSION_17
     }
     lint {
-        // AGP 9.2 K2 lint crashes on pinned Vela sources during release assembly.
-        checkReleaseBuilds = false
         disable += setOf("UnsafeOptInUsageError", "UnsafeOptInUsageWarning")
     }
     tasks.withType<KotlinCompile>().configureEach { compilerOptions.jvmTarget.set(JvmTarget.JVM_17) }

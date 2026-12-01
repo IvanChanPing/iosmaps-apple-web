@@ -26,14 +26,6 @@ android {
     ndkVersion = "27.0.12077973"
     externalNativeBuild { cmake { path = file("src/main/cpp/CMakeLists.txt"); version = "3.22.1" } }
     buildFeatures { compose = true; buildConfig = true }
-    // Installable CI releases use the existing signing identity without debug runtime overhead.
-    buildTypes {
-        getByName("release") {
-            isDebuggable = false
-            isMinifyEnabled = false
-            signingConfig = signingConfigs.getByName("debug")
-        }
-    }
     compileOptions {
         isCoreLibraryDesugaringEnabled = true
         sourceCompatibility = JavaVersion.VERSION_17
@@ -50,8 +42,6 @@ dependencies {
     implementation("androidx.compose.material:material-icons-extended")
     implementation("androidx.activity:activity-compose:1.13.0")
     implementation("androidx.core:core-ktx:1.18.0")
-    // Install bundled Compose and library profiles for direct APK installs.
-    implementation("androidx.profileinstaller:profileinstaller:1.4.1")
     // Purpose: reuse the donor's Vela guidance screen in this application, with its Hilt graph.
     // Invocation: Directions GO -> VelaNavigationActivity; Apple WebView remains in the back stack.
     // Contract: identical donor modules, no Google map/navigation dependency; runtime validation pending.
