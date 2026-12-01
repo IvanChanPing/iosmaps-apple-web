@@ -73,23 +73,23 @@ jobs:
           (cd vendor/Vela && grep -E '  (app/src/main/assets/flock_cameras.bin|docs/screenshots/(01-map|08-map-light).png)$' ../../vela-upstream.sha256 | sha256sum --check -)
 
       - name: Compile APK
-        run: ./gradlew --no-daemon --max-workers=2 -Pkotlin.compiler.execution.strategy=in-process :app:assembleDebug
+        run: ./gradlew --no-daemon --max-workers=2 -Pkotlin.compiler.execution.strategy=in-process :app:assembleRelease
 
       - name: Verify and stage APK
         run: |
           set -euo pipefail
-          cp app/build/outputs/apk/debug/app-debug.apk iosmaps-apple-web-debug.apk
-          "$ANDROID_HOME/build-tools/36.0.0/apksigner" verify --print-certs iosmaps-apple-web-debug.apk
-          "$ANDROID_HOME/build-tools/36.0.0/aapt" dump badging iosmaps-apple-web-debug.apk | grep "package: name='com.iosmaps.appleweb'"
-          sha256sum iosmaps-apple-web-debug.apk > iosmaps-apple-web-debug.apk.sha256
+          cp app/build/outputs/apk/release/app-release.apk iosmaps-apple-web-release.apk
+          "$ANDROID_HOME/build-tools/36.0.0/apksigner" verify --print-certs iosmaps-apple-web-release.apk
+          "$ANDROID_HOME/build-tools/36.0.0/aapt" dump badging iosmaps-apple-web-release.apk | grep "package: name='com.iosmaps.appleweb'"
+          sha256sum iosmaps-apple-web-release.apk > iosmaps-apple-web-release.apk.sha256
 
       - name: Upload APK artifact
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: maps-web-${{ github.run_number }}
           path: |
-            iosmaps-apple-web-debug.apk
-            iosmaps-apple-web-debug.apk.sha256
+            iosmaps-apple-web-release.apk
+            iosmaps-apple-web-release.apk.sha256
           if-no-files-found: error
           compression-level: 0
 
@@ -99,7 +99,7 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           gh release create "ci-${GITHUB_RUN_NUMBER}-${GITHUB_RUN_ATTEMPT}" \
-            iosmaps-apple-web-debug.apk iosmaps-apple-web-debug.apk.sha256 \
+            iosmaps-apple-web-release.apk iosmaps-apple-web-release.apk.sha256 \
             --target "$GITHUB_SHA" \
             --title "Maps Web CI ${GITHUB_RUN_NUMBER} — $(date -u '+%Y-%m-%d %H:%M UTC')" \
             --notes "$(date -u '+%Y-%m-%d %H:%M UTC') — GitHub-built APK from ${GITHUB_SHA}. Signature and package identity checked; device UI testing is separate."
