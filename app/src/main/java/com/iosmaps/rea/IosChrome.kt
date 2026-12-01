@@ -32,7 +32,6 @@ import androidx.compose.animation.core.tween
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
-import androidx.compose.ui.graphics.lerp
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.selection.toggleable
 import androidx.compose.foundation.selection.selectable
@@ -179,22 +178,25 @@ internal object ChromeText {
 }
 
 /** Liquid-glass look (see the LIMIT note above): translucent body + top sheen + lit rim. */
-internal fun Modifier.glass(shape: Shape, fill: Float = ChromeGlass.fill, dark: Float = 0f): Modifier =
+internal fun Modifier.glass(shape: Shape, fill: Float = ChromeGlass.fill, raised: Float = 0f): Modifier =
     // floatingShadow — every floating surface casts a soft shadow onto the map (user 2026-11-29)
     this.shadow(16.dp, shape, clip = false, ambientColor = Color.Black.copy(alpha = 0.22f), spotColor = Color.Black.copy(alpha = 0.38f)) // more visible (user 2026-11-30)
         .clip(shape)
         // [C1] blur off: plain translucent body (the pre-blur look). Flip ChromeGlass.mapBlur to bring the blur back.
-        .then(if (ChromeGlass.mapBlur) Modifier.blurredMapBehind(fill) else Modifier.background(lerp(Color.White.copy(alpha = fill), Color.Black.copy(alpha = LiveTune.darkGlassFill), dark))) // dark: 0 = white glass, 1 = satellite dark glass
+        .then(if (ChromeGlass.mapBlur) Modifier.blurredMapBehind(fill) else Modifier.background(Color.White.copy(alpha = fill)))
         .then(
             if (DevFlags.liquidGlass) Modifier
                 .background(Brush.verticalGradient(listOf(Color.White.copy(alpha = 0.35f), Color.Transparent)))
                 .border(ChromeGlass.rimWidth, Brush.verticalGradient(listOf(ChromeGlass.rimTop, ChromeGlass.rimBottom)), shape)
             else Modifier, // plain transparent: just the translucent body + shadow
         )
-
-/** Icon/text colour on a chrome button: white over satellite dark glass, else the light-mode grey. */
-internal fun chromeGlyph(dark: Boolean, light: Color = Color.Black.copy(alpha = 0.56f)): Color =
-    if (dark) Color.White.copy(alpha = LiveTune.darkGlyphAlpha) else light
+        // raised (0..1): 3D look — top sheen, soft bottom shade, lit rim (user 2026-12-01). Values: LiveTune.raised*.
+        .then(
+            if (raised > 0f) Modifier
+                .background(Brush.verticalGradient(0f to Color.White.copy(alpha = LiveTune.raisedSheenAlpha * raised), 0.55f to Color.Transparent, 1f to Color.Black.copy(alpha = LiveTune.raisedShadeAlpha * raised)))
+                .border(LiveTune.raisedRimWidth.dp, Brush.verticalGradient(listOf(Color.White.copy(alpha = LiveTune.raisedRimTopAlpha * raised), Color.White.copy(alpha = LiveTune.raisedRimBottomAlpha * raised))), shape)
+            else Modifier,
+        )
 
 /**
  * blurredMapBehind — frosted-glass body: this surface's own slice of the blurred map snapshot (GlassBackdrop) drawn

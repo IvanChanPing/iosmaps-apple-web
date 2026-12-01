@@ -91,8 +91,6 @@ object MapChromeState {
     var showSearchHere by mutableStateOf(false)
     /** 3D buildings layer on/off — the 2D/3D button's job (user 2026-11-29). */
     var buildings by mutableStateOf(true)
-    /** Satellite/hybrid map showing: search bar, 2D/3D, binoculars and the right pill switch to dark glass + white glyphs (user 2026-12-01 iOS screenshot). Set by MainActivity.applyMapMode. */
-    var satellite by mutableStateOf(false)
 
     var onCompassTap: () -> Unit = {}
     var onPitchTap: () -> Unit = {}
@@ -186,7 +184,7 @@ private fun CompassButton(size: androidx.compose.ui.unit.Dp, enabled: Boolean) {
 private fun PitchButton(size: androidx.compose.ui.unit.Dp, enabled: Boolean) {
     val pitched = MapChromeState.buildings // "2D" = buildings on, tap to flatten
     Box(
-        Modifier.size(size).glass(CircleShape, dark = if (MapChromeState.satellite) 1f else 0f) /* glass + shadow; dark on satellite */
+        Modifier.size(size).glass(CircleShape, raised = 1f) /* glass + shadow, raised 3D look */
             .then(if (enabled) Modifier else Modifier.clearAndSetSemantics {})
             .semantics {
                 contentDescription = pitchAccessibility(pitched)
@@ -196,7 +194,7 @@ private fun PitchButton(size: androidx.compose.ui.unit.Dp, enabled: Boolean) {
         contentAlignment = Alignment.Center,
     ) {
         // Accessibility labels are the original strings; the visible text is provisional artwork.
-        BasicText(if (pitched) "2D" else "3D", style = TextStyle(fontFamily = MapsTypography.family, fontSize = 15.sp, fontWeight = FontWeight.SemiBold, color = chromeGlyph(MapChromeState.satellite)))
+        BasicText(if (pitched) "2D" else "3D", style = TextStyle(fontFamily = MapsTypography.family, fontSize = 15.sp, fontWeight = FontWeight.SemiBold, color = Color.Black.copy(alpha = 0.56f)))
     }
 }
 

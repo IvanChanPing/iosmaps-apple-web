@@ -214,7 +214,7 @@ object RecentSearches {
 
 /** Mic inside the search field: opens the system speech recogniser and puts the text into the query. */
 @Composable
-internal fun SearchMicButton(onText: (String) -> Unit, tint: Color = Verified_placeholderColor) {
+internal fun SearchMicButton(onText: (String) -> Unit) {
     val context = LocalContext.current
     val launcher = rememberLauncherForActivityResult(ActivityResultContracts.StartActivityForResult()) { r ->
         val text = r.data?.getStringArrayListExtra(RecognizerIntent.EXTRA_RESULTS)?.firstOrNull()
@@ -235,7 +235,7 @@ internal fun SearchMicButton(onText: (String) -> Unit, tint: Color = Verified_pl
                     Toast.makeText(context, "Speech input isn't available on this device", Toast.LENGTH_SHORT).show()
                 }
             },
-        colorFilter = ColorFilter.tint(tint),
+        colorFilter = ColorFilter.tint(Verified_placeholderColor),
     )
 }
 
@@ -274,7 +274,7 @@ internal fun LookAroundButton(modifier: Modifier, enabled: Boolean = true) {
     Box(
         modifier
             .size(ExtrasProvisional.lookAroundButton)
-            .glass(CircleShape, dark = if (MapChromeState.satellite) 1f else 0f) // liquid-glass look (IosChrome); dark on satellite
+            .glass(CircleShape, raised = 1f) // liquid-glass look (IosChrome), raised 3D look
             .onGloballyPositioned { LookAroundState.sourceBounds = it.boundsInWindow() }
             // tap = Look Around; long-press = developer flag: place-card mode
             .combinedClickable(
@@ -295,20 +295,20 @@ internal fun LookAroundButton(modifier: Modifier, enabled: Boolean = true) {
         Image(
             painterResource(R.drawable.sf_binoculars_fill), contentDescription = ExtrasStrings.lookAround,
             modifier = Modifier.height(ExtrasProvisional.lookAroundSymbol),
-            colorFilter = ColorFilter.tint(chromeGlyph(MapChromeState.satellite)),
+            colorFilter = ColorFilter.tint(Color.Black.copy(alpha = 0.56f)),
         )
     }
 }
 
 /** sheetGrabber — small grey capsule centred at the very top of the floating bar (drawn over the header's top padding). */
 @Composable
-internal fun SheetGrabber(modifier: Modifier, dark: Float = 0f) {
+internal fun SheetGrabber(modifier: Modifier) {
     Box(
         modifier
             .padding(top = ExtrasProvisional.grabberTop)
             .size(ExtrasProvisional.grabberWidth, ExtrasProvisional.grabberHeight)
             .clip(CircleShape)
-            .background(androidx.compose.ui.graphics.lerp(ExtrasProvisional.grabberColor, Color.White.copy(alpha = 0.45f), dark)), // light grey on the satellite bar
+            .background(ExtrasProvisional.grabberColor),
     )
 }
 
