@@ -104,6 +104,9 @@ class ConsumerMapController(private val context: Context) : LocationListener {
     private var desiredPadding = 0
     private var pendingFit = false
     var onCameraChanged: (MapCoordinate, Double, Double) -> Unit = { _, _, _ -> }
+    /** Tilt reports from the web map (degrees 0..70, patched = renderer tilt patch active). */
+    var onPitchChanged: (Double, Boolean) -> Unit = { _, _ -> }
+    private var desiredPitch = 0.0
     var onRouteSelected: (Int) -> Unit = {}
     private val navArrowDataUrl by lazy { drawableDataUrl(R.drawable.ic_nav_arrow) }
 
@@ -145,6 +148,7 @@ class ConsumerMapController(private val context: Context) : LocationListener {
         main.removeCallbacksAndMessages(null)
         unbind()
         onCameraChanged = { _, _, _ -> }
+        onPitchChanged = { _, _ -> }
         onRouteSelected = {}
         locationManager.removeUpdates(this)
         ready = false
@@ -290,6 +294,13 @@ class ConsumerMapController(private val context: Context) : LocationListener {
 
     fun setTrafficEnabled(enabled: Boolean) {
         DiagLog.log("CONSUMERMAP", "event=traffic_request", "enabled=${if (enabled) 1 else 0}", "supported=0")
+    }
+
+    /** 2D/3D tilt of the Apple web map in degrees (0 = flat, max 70) over [animMs]. Needs TiltRendererPatch; JS answers via onPitch. */
+    fun setPitch(degrees: Double, animMs: Int = 0) {
+        desiredPitch = degrees.coerceIn(0.0, 70.0)
+        call("setPitch", "$desiredPitch,${animMs.coerceAtLeast(0)}")
+        DiagLog.log("CONSUMERMAP", "event=pitch_request", "deg=$desiredPitch", "ms=$animMs", "ready=${if (ready) 1 else 0}")
     }
 
     fun setBuildings3DEnabled(enabled: Boolean) {
@@ -493,6 +504,7 @@ class ConsumerMapController(private val context: Context) : LocationListener {
         desiredManeuver?.let { call("setNavigationManeuver", it.toString()) }
         desiredUserLocation?.let { call("setUserLocation", JSONObject().put("latitude", it.latitude).put("longitude", it.longitude).toString()) }
         desiredCamera?.let { call("setCamera", it.toString()) }
+        if (desiredPitch > 0.0) call("setPitch", "$desiredPitch,0")
         if (pendingFit) { pendingFit = false; call("fitItems") }
     }
 
@@ -567,6 +579,10 @@ class ConsumerMapController(private val context: Context) : LocationListener {
             if (!request.isForMainFrame) return false
             return !request.url.isAllowedConsumerPage()
         }
+
+        // Tilt: serve Apple's renderer with the 2D/3D patch (TiltRendererPatch). Runs on the WebView network thread.
+        override fun shouldInterceptRequest(view: WebView, request: WebResourceRequest): WebResourceResponse? =
+            if (TiltRendererPatch.isRenderer(request.url)) TiltRendererPatch.response(request.url.toString(), request.requestHeaders) else null
 
         override fun onPageStarted(view: WebView, url: String?, favicon: Bitmap?) {
             ready = false
@@ -652,6 +668,13 @@ class ConsumerMapController(private val context: Context) : LocationListener {
 
         @JavascriptInterface fun onGesture() = main.post(gestureCallback)
 
+        @JavascriptInterface fun onPitch(deg: Double, patched: Boolean) = main.post {
+            if (disposed) return@post
+            desiredPitch = deg.coerceIn(0.0, 70.0)
+            onPitchChanged(desiredPitch, patched)
+            DiagLog.log("CONSUMERMAP", "event=pitch", "deg=${"%.1f".format(deg)}", "patched=${if (patched) 1 else 0}")
+        }
+
         @JavascriptInterface fun onCamera(raw: String) = main.post {
             if (disposed) return@post
             val p = runCatching { JSONObject(raw.take(512)) }.getOrNull() ?: return@post
@@ -697,6 +720,66 @@ class ConsumerMapController(private val context: Context) : LocationListener {
 }
 
 private fun Uri.isAllowedConsumerPage(): Boolean = scheme == "https" && host == "maps.apple.com"
+
+
+/**
+ * TiltRendererPatch — lets the Apple web map tilt (2D/3D) by patching Apple's WebGL renderer script
+ * cdn.apple-mapkit.com/ti/csr/1.x.x/mk-csr.js as the WebView downloads it (user 2026-12-01).
+ * Two patches, both found and box-tested on MapKit 6.1.203 (headless probe /tmp/tiltprobe/probe.py):
+ *  1. camera k.gL (builds the view matrix every frame from a fresh camera clone): at the START of its body set
+ *     this.vf (pitch, radians) from globalThis.__iosPitch when set. Inserting after `var m=this.view,` is a
+ *     SyntaxError that silently kills the renderer — the anchor below cuts right after `function(){`.
+ *  2. camera k.gp (unprojects a screen corner for tile coverage, module 111 tT): the original unprojects at a fixed
+ *     depth, which only matches the ground top-down, so a tilted view never loaded far tiles. When pitched, gp now
+ *     intersects the near→far ray with the ground plane (z = Tc[2]), clamped to the far plane. Flat view = original.
+ * Fail-safe: if Apple changes the file and an anchor does not match exactly once, the ORIGINAL script is served
+ * (map keeps working, 3D reports unavailable) and the result is logged to DiagLog (event=tilt_patch).
+ */
+private object TiltRendererPatch {
+    private const val GP_OLD = "k.prototype.gp=function(m,g){m=[m,g,this.Fc[14],1];w.wa.Zc(m,m,this.gD);return[m[0]/m[3],m[1]/m[3],m[2]/m[3]]};"
+    private const val GP_NEW = "k.prototype.gpOrig=function(m,g){m=[m,g,this.Fc[14],1];w.wa.Zc(m,m,this.gD);return[m[0]/m[3],m[1]/m[3],m[2]/m[3]]};" +
+        "k.prototype.gp=function(m,g){if(!this.vf)return this.gpOrig(m,g);var a=[m,g,-1,1],b=[m,g,1,1];w.wa.Zc(a,a,this.gD);w.wa.Zc(b,b,this.gD);" +
+        "a=[a[0]/a[3],a[1]/a[3],a[2]/a[3]];b=[b[0]/b[3],b[1]/b[3],b[2]/b[3]];var z0=this.Tc[2]||0,d=b[2]-a[2],t=d!==0?(z0-a[2])/d:1;if(!(t>=0&&t<=1))t=1;" +
+        "return[a[0]+(b[0]-a[0])*t,a[1]+(b[1]-a[1])*t,z0]};"
+    private const val GL_HOOK = "if(globalThis.__iosPitch!=null)this.vf=globalThis.__iosPitch;"
+    private const val PITCH_NOTIFY = "this.notify(\"pitch\",m)"
+    private val GL_ANCHOR = Regex("[\\w\\x24]+\\.prototype\\.[\\w\\x24]+=function\\(\\)\\{var [\\w\\x24]+=this\\.view,")
+    @Volatile private var cache: Pair<String, ByteArray>? = null
+
+    fun isRenderer(url: Uri): Boolean = url.host == "cdn.apple-mapkit.com" && url.path?.endsWith("/mk-csr.js") == true
+
+    /** Called on the WebView's network thread. Returns null (WebView loads normally) only if the download itself fails. */
+    fun response(url: String, headers: Map<String, String>?): WebResourceResponse? {
+        cache?.let { if (it.first == url) return build(it.second) }
+        val conn = java.net.URL(url).openConnection() as java.net.HttpURLConnection
+        return try {
+            conn.connectTimeout = 10_000; conn.readTimeout = 20_000
+            headers?.forEach { (k, v) -> if (!k.equals("Accept-Encoding", true)) conn.setRequestProperty(k, v) }
+            if (conn.responseCode != 200) {
+                DiagLog.log("CONSUMERMAP", "event=tilt_patch", "result=http_${conn.responseCode}"); return null
+            }
+            val src = conn.inputStream.use { it.readBytes() }.toString(Charsets.UTF_8)
+            val anchors = GL_ANCHOR.findAll(src).toList()
+            val gpCount = src.split(GP_OLD).size - 1
+            val out = if (anchors.size == 1 && gpCount == 1 && src.contains(PITCH_NOTIFY)) {
+                val cut = anchors[0].range.first + anchors[0].value.indexOf('{') + 1
+                "globalThis.__iosTiltPatch=1;" + (src.substring(0, cut) + GL_HOOK + src.substring(cut)).replace(GP_OLD, GP_NEW)
+            } else src
+            val patched = out !== src
+            DiagLog.log("CONSUMERMAP", "event=tilt_patch", "result=${if (patched) "ok" else "skipped"}",
+                "glAnchors=${anchors.size}", "gp=$gpCount", "bytes=${src.length}", "url=${url.substringAfter("mapkitVersion=", "?").take(16)}")
+            val bytes = out.toByteArray(Charsets.UTF_8)
+            cache = url to bytes
+            build(bytes)
+        } catch (e: Exception) {
+            DiagLog.log("CONSUMERMAP", "event=tilt_patch", "result=error", "error=${e.javaClass.simpleName}:${e.message?.take(80)}")
+            null
+        } finally { conn.disconnect() }
+    }
+
+    private fun build(bytes: ByteArray) = WebResourceResponse("application/javascript", "UTF-8", 200, "OK",
+        mapOf("Access-Control-Allow-Origin" to "*", "Cache-Control" to "no-store"), java.io.ByteArrayInputStream(bytes))
+}
 
 private fun MapCoordinate.isConsumerCoordinate(): Boolean =
     latitude in -85.05112878..85.05112878 && longitude in -180.0..180.0
@@ -795,6 +878,21 @@ private val CONSUMER_NAV_SCRIPT = """
   function trafficColor(level){return level==='slow'?'#ff9f0a':level==='heavy'?'#ff3b30':level==='severe'?'#a80000':'#007aff'}
   function setRoutes(payload){const ghost=payload?.ghost?coords(payload.ghost):null;clearRoutes();if(!state.map||!payload?.routes?.length)return;if(ghost&&ghost.length>1)line(ghost,{strokeColor:'#8e8e93',strokeOpacity:.46,lineWidth:5,lineCap:'round',lineJoin:'round'},false);payload.routes.forEach((r,i)=>{const firstOverlay=state.routeOverlays.length;const c=coords(r.points);if(c.length<2)return;if(i>0){line(c,{strokeColor:'#8e8e93',strokeOpacity:.62,lineWidth:4.5,lineCap:'round',lineJoin:'round'},false)}else{line(c,{strokeColor:'#ffffff',lineWidth:10,lineCap:'round',lineJoin:'round',strokeEnd:payload.reveal?0:1},true);if(r.traffic?.length){r.traffic.forEach(t=>{const seg=c.slice(Math.max(0,t.start),Math.min(c.length,t.end+1));if(seg.length>1)line(seg,{strokeColor:trafficColor(t.level),lineWidth:6,lineCap:'round',lineJoin:'round',strokeEnd:payload.reveal?0:1},true)})}else line(c,{strokeColor:'#007aff',lineWidth:6,lineCap:'round',lineJoin:'round',strokeEnd:payload.reveal?0:1},true)}state.routeOverlays.slice(firstOverlay).forEach(o=>{o.__consumerRouteIndex=i;o.enabled=true});if(r.time){const n=document.createElement('div');n.className='consumer-map-node consumer-route-label '+(i===0?'selected':'');n.innerHTML='<strong></strong><span></span>';n.querySelector('strong').textContent=r.time;n.querySelector('span').textContent=r.subtitle||'';n.style.pointerEvents='auto';n.onclick=()=>bridge()?.onRoute(i);document.body.appendChild(n);state.routeLabels.push({node:n,coordinate:r.points[Math.floor(r.points.length/2)]&&{latitude:r.points[Math.floor(r.points.length/2)][0],longitude:r.points[Math.floor(r.points.length/2)][1]}})}});const last=payload.routes[0].points[payload.routes[0].points.length-1];if(last){state.destination=node('consumer-destination');state.destinationData={latitude:last[0],longitude:last[1]}}queue();if(payload.reveal){const start=performance.now();const tick=now=>{const p=Math.max(0,Math.min(1,(now-start)/1400));state.routePrimary.forEach(o=>o.style.strokeEnd=p);if(p<1)requestAnimationFrame(tick)};requestAnimationFrame(tick)}}
   function setRouteProgress(t){const v=Math.max(0,Math.min(1,Number(t)||0));state.routePrimary.forEach(o=>o.style.strokeStart=v)}
+  // Tilt (2D/3D): mk-csr.js is patched natively by TiltRendererPatch (gL pitch override + ground-intersect tile coverage).
+  // globalThis.__iosTiltPatch is set only when that patch applied; negative renderer pitch = horizon at the top.
+  state.pitch = 0; let tiltAnim = 0, nudgeFlip = false;
+  function nudge(){const m=state.map;if(!m)return;const d=m.cameraDistance;nudgeFlip=!nudgeFlip;m.setCameraDistanceAnimated(d*(nudgeFlip?1.00001:0.99999),false)}
+  function applyPitch(deg){state.pitch=Math.max(0,Math.min(70,deg));globalThis.__iosPitch=state.pitch>0.01?-state.pitch*Math.PI/180:null;nudge()}
+  function reportPitch(){bridge()?.onPitch(state.pitch,!!globalThis.__iosTiltPatch)}
+  function setPitch(deg,ms){if(!globalThis.__iosTiltPatch){reportPitch();return}cancelAnimationFrame(tiltAnim);const from=state.pitch,to=Math.max(0,Math.min(70,Number(deg)||0)),dur=Math.max(0,Number(ms)||0),t0=performance.now();if(!dur){applyPitch(to);reportPitch();return}const step=now=>{const k=Math.min(1,(now-t0)/dur),e=1-Math.pow(1-k,3);applyPitch(from+(to-from)*e);if(k<1)tiltAnim=requestAnimationFrame(step);else reportPitch()};tiltAnim=requestAnimationFrame(step)}
+  // Two-finger vertical drag tilts (iOS gesture). Starts only when both fingers move the same way with little spread change,
+  // then the touch/pointer moves are kept from MapKit so it does not also pinch-zoom.
+  const tg={armed:false,on:false,ay:0,by:0,sep:0,p0:0};
+  const two=e=>e.touches&&e.touches.length===2;
+  addEventListener('touchstart',e=>{if(!two(e)){tg.armed=false;return}const a=e.touches[0],b=e.touches[1];tg.armed=true;tg.on=false;tg.ay=a.clientY;tg.by=b.clientY;tg.sep=Math.hypot(a.clientX-b.clientX,a.clientY-b.clientY);tg.p0=state.pitch},{capture:true,passive:false});
+  addEventListener('touchmove',e=>{if(!tg.armed||!two(e)||!globalThis.__iosTiltPatch)return;const a=e.touches[0],b=e.touches[1],da=a.clientY-tg.ay,db=b.clientY-tg.by,sep=Math.hypot(a.clientX-b.clientX,a.clientY-b.clientY);if(!tg.on){if(Math.abs(sep-tg.sep)>24){tg.armed=false;return}if(Math.abs(da)<10||Math.abs(db)<10||da*db<=0)return;tg.on=true;tg.ay=a.clientY;tg.by=b.clientY;tg.p0=state.pitch}e.preventDefault();e.stopImmediatePropagation();cancelAnimationFrame(tiltAnim);applyPitch(tg.p0-((a.clientY-tg.ay)+(b.clientY-tg.by))/2*0.3)},{capture:true,passive:false});
+  addEventListener('touchend',e=>{if(tg.on){e.stopImmediatePropagation();reportPitch()}if(!two(e)){tg.armed=false;tg.on=false}},{capture:true,passive:false});
+  addEventListener('pointermove',e=>{if(tg.on&&e.pointerType==='touch'){e.preventDefault();e.stopImmediatePropagation()}},{capture:true,passive:false});
   function setMapType(type){if(state.map)state.map.mapType=['standard','satellite','hybrid'].includes(type)?type:'standard'}
   // Sheet layout reports obstruction only. Global padding would reposition the live map on close.
   // Explicit setCamera/fitItems consume this value; sheet movement itself has no camera side effects.
@@ -805,7 +903,7 @@ private val CONSUMER_NAV_SCRIPT = """
   function reportReady(){if(state.map)bridge()?.onReady()}
   function install(){viewport();const m=window.mapkit?.maps?.[0];if(!m){if(++state.attempts<900)requestAnimationFrame(install);else bridge()?.onError('Consumer map','Timed out waiting for maps.apple.com renderer');return}state.map=m;m.isScrollEnabled=true;m.isZoomEnabled=true;m.isRotationEnabled=true;m.showsCompass=mapkit.FeatureVisibility.Visible;m.addEventListener('select',e=>{if(Number.isInteger(e.overlay?.__consumerRouteIndex)){bridge()?.onRoute(e.overlay.__consumerRouteIndex);return}const a=e.annotation||m.selectedAnnotation;if(!a)return;const browse=state.browseAnnotations.includes(a)||state.favouriteAnnotations.get(a.__consumerId)===a;if(a!==state.pin){if(state.pinOwned)releasePin();state.pin=a;state.pinOwned=a===state.appPin}emitSelection(a,urlPlaceId(),30,state.pinOwned?'app-marker':(browse?'apple-browse-marker':'apple-place'))});m.addEventListener('region-change-start',startTracking);m.addEventListener('region-change-end',()=>{stopTracking();publishCamera()});const target=document.querySelector('#shell-map')||document.body;target.addEventListener('pointerdown',e=>{state.pointer={x:e.clientX,y:e.clientY,time:performance.now()};state.gestureSent=false},true);target.addEventListener('pointermove',e=>{if(!state.pointer)return;const d=Math.hypot(e.clientX-state.pointer.x,e.clientY-state.pointer.y);if(d>6&&!state.gestureSent){state.gestureSent=true;bridge()?.onGesture()}},true);target.addEventListener('pointerup',e=>{const p=state.pointer;state.pointer=null;if(!p)return;const d=Math.hypot(e.clientX-p.x,e.clientY-p.y);if(performance.now()-p.time>=500&&d<12){const c=m.convertPointOnPageToCoordinate(new DOMPoint(e.clientX,e.clientY));if(c)bridge()?.onLongPress(JSON.stringify({latitude:c.latitude,longitude:c.longitude}))}},true);bridge()?.onCamera(JSON.stringify({event:'controls',scroll:m.isScrollEnabled,zoom:m.isZoomEnabled,rotation:m.isRotationEnabled,compass:String(m.showsCompass)}));publishCamera();bridge()?.onReady()}
   addEventListener('resize',viewport);visualViewport?.addEventListener('resize',viewport);
-  window.__consumerNavAdapter={setPin,setBrowsePlaces,setFavouritePlaces,setUserLocation,setNavigationPose,setNavigationManeuver,clearNavigation,setRoutes,clearRoutes,setRouteProgress,setMapType,setCamera,setBottomPadding,fitItems,reportReady};
+  window.__consumerNavAdapter={setPin,setBrowsePlaces,setFavouritePlaces,setUserLocation,setNavigationPose,setNavigationManeuver,clearNavigation,setRoutes,clearRoutes,setRouteProgress,setMapType,setPitch,setCamera,setBottomPadding,fitItems,reportReady};
   install();
 })()
 """.trimIndent()
