@@ -582,7 +582,11 @@ class ConsumerMapController(private val context: Context) : LocationListener {
 
         // Tilt: serve Apple's renderer with the 2D/3D patch (TiltRendererPatch). Runs on the WebView network thread.
         override fun shouldInterceptRequest(view: WebView, request: WebResourceRequest): WebResourceResponse? =
-            if (TiltRendererPatch.isRenderer(request.url)) TiltRendererPatch.response(request.url.toString(), request.requestHeaders) else null
+            when {
+                TiltRendererPatch.isRenderer(request.url) -> TiltRendererPatch.response(request.url.toString(), request.requestHeaders)
+                request.url.host == "maps.apple.com" && request.url.path?.startsWith("/__iosmaps/bldg/") == true -> buildingTileResponse(request.url)
+                else -> null
+            }
 
         override fun onPageStarted(view: WebView, url: String?, favicon: Bitmap?) {
             ready = false
@@ -668,6 +672,10 @@ class ConsumerMapController(private val context: Context) : LocationListener {
 
         @JavascriptInterface fun onGesture() = main.post(gestureCallback)
 
+        @JavascriptInterface fun onBuildings(message: String) {
+            DiagLog.log("CONSUMERMAP", "event=buildings", "msg=${message.take(300)}")
+        }
+
         @JavascriptInterface fun onPitch(deg: Double, patched: Boolean) = main.post {
             if (disposed) return@post
             desiredPitch = deg.coerceIn(0.0, 70.0)
@@ -735,6 +743,23 @@ private fun Uri.isAllowedConsumerPage(): Boolean = scheme == "https" && host == 
  * Fail-safe: if Apple changes the file and an anchor does not match exactly once, the ORIGINAL script is served
  * (map keeps working, 3D reports unavailable) and the result is logged to DiagLog (event=tilt_patch).
  */
+/** 3D buildings: serve one decoded z15 style-73 tile to the page (AppleBuildingTiles); the JS WebGL layer draws it. Network thread. */
+private fun buildingTileResponse(url: Uri): WebResourceResponse {
+    val parts = url.path.orEmpty().removePrefix("/__iosmaps/bldg/").split('/')
+    val headers = mapOf("Cache-Control" to "no-store", "Access-Control-Allow-Origin" to "*")
+    return try {
+        val z = parts.getOrNull(0)?.toIntOrNull(); val x = parts.getOrNull(1)?.toIntOrNull(); val y = parts.getOrNull(2)?.toIntOrNull()
+        if (z == null || x == null || y == null) throw java.io.IOException("bad path")
+        val t0 = System.nanoTime()
+        val mesh = AppleBuildingTiles.mesh(z, x, y)
+        DiagLog.log("CONSUMERMAP", "event=buildings_tile", "tile=$z/$x/$y", "verts=${mesh.size / 12}", "ms=${(System.nanoTime() - t0) / 1_000_000}")
+        WebResourceResponse("application/octet-stream", null, 200, "OK", headers, java.io.ByteArrayInputStream(mesh))
+    } catch (e: Exception) {
+        DiagLog.log("CONSUMERMAP", "event=buildings_tile", "path=${url.path?.take(48)}", "error=${e.javaClass.simpleName}:${e.message?.take(100)}")
+        WebResourceResponse("text/plain", "UTF-8", 503, "Unavailable", headers, java.io.ByteArrayInputStream(ByteArray(0)))
+    }
+}
+
 private object TiltRendererPatch {
     private const val GP_OLD = "k.prototype.gp=function(m,g){m=[m,g,this.Fc[14],1];w.wa.Zc(m,m,this.gD);return[m[0]/m[3],m[1]/m[3],m[2]/m[3]]};"
     private const val GP_NEW = "k.prototype.gpOrig=function(m,g){m=[m,g,this.Fc[14],1];w.wa.Zc(m,m,this.gD);return[m[0]/m[3],m[1]/m[3],m[2]/m[3]]};" +
@@ -893,6 +918,71 @@ private val CONSUMER_NAV_SCRIPT = """
   addEventListener('touchmove',e=>{if(!tg.armed||!two(e)||!globalThis.__iosTiltPatch)return;const a=e.touches[0],b=e.touches[1],da=a.clientY-tg.ay,db=b.clientY-tg.by,sep=Math.hypot(a.clientX-b.clientX,a.clientY-b.clientY);if(!tg.on){if(Math.abs(sep-tg.sep)>24){tg.armed=false;return}if(Math.abs(da)<10||Math.abs(db)<10||da*db<=0)return;tg.on=true;tg.ay=a.clientY;tg.by=b.clientY;tg.p0=state.pitch}e.preventDefault();e.stopImmediatePropagation();cancelAnimationFrame(tiltAnim);applyPitch(tg.p0-((a.clientY-tg.ay)+(b.clientY-tg.by))/2*0.3)},{capture:true,passive:false});
   addEventListener('touchend',e=>{if(tg.on){e.stopImmediatePropagation();reportPitch()}if(!two(e)){tg.armed=false;tg.on=false}},{capture:true,passive:false});
   addEventListener('pointermove',e=>{if(tg.on&&e.pointerType==='touch'){e.preventDefault();e.stopImmediatePropagation()}},{capture:true,passive:false});
+  // 3D buildings (Claude 2026-12-01): Apple style-73 building meshes (AppleBuildingTiles, served at /__iosmaps/bldg/15/x/y)
+  // drawn INSIDE Apple's renderer through MapKit's own WebGLLayer, above its Buildings layer. The view matrix is rebuilt from
+  // the layer camera (bounds.origin = map centre, y from north): P(fovy,aspect,.15d,max(2.3d,..)) * T(0,0,-d) * RX(-pitch) *
+  // RZ(rotation), d = height/2/tan(fovy/2) — checked equal to the renderer's own matrix flat and tilted+rotated (headless).
+  // Tiles are positioned relative to the map centre (float precision). GPU uploads happen only inside render(), and the
+  // renderer's VAO/buffer bindings are restored afterwards. Vertex = 12 B: int16 x,y (tile units*16384, y up), uint16 height dm,
+  // u8 face, u8 0, u8 r,g,b, u8 0. Logs go to Android via bridge onBuildings (DiagLog event=buildings).
+  const BZ = 15, BN = 1 << BZ;
+  const BL = {gl:null, prog:null, loc:null, tiles:new Map(), order:[], queue:[], pending:new Set(), failed:new Map(), layer:null, drawn:-1, loaded:0, err:0};
+  function bReport(msg){try{bridge()?.onBuildings(String(msg).slice(0,300))}catch(e){}}
+  function bMul(a,b){const o=new Array(16);for(let i=0;i<4;i++)for(let j=0;j<4;j++){let s=0;for(let k=0;k<4;k++)s+=a[k*4+j]*b[i*4+k];o[i*4+j]=s}return o}
+  function bT(x,y,z){return [1,0,0,0, 0,1,0,0, 0,0,1,0, x,y,z,1]}
+  function bRX(a){const c=Math.cos(a),s=Math.sin(a);return [1,0,0,0, 0,c,s,0, 0,-s,c,0, 0,0,0,1]}
+  function bRZ(a){const c=Math.cos(a),s=Math.sin(a);return [c,s,0,0, -s,c,0,0, 0,0,1,0, 0,0,0,1]}
+  function bPersp(f,asp,n,fa){const e=1/Math.tan(f/2),q=1/(n-fa);return [e/asp,0,0,0, 0,e,0,0, 0,0,(fa+n)*q,-1, 0,0,2*fa*n*q,0]}
+  function bShader(gl,type,src){const s=gl.createShader(type);gl.shaderSource(s,src);gl.compileShader(s);if(!gl.getShaderParameter(s,gl.COMPILE_STATUS))throw new Error(gl.getShaderInfoLog(s));return s}
+  function bAdded(gl){
+    BL.gl=gl;
+    const vs='#version 300 es\nin vec2 aPos;in float aH;in vec3 aCol;uniform mat4 uVP;uniform vec2 uOff;uniform float uTile;uniform float uZ;out vec3 vCol;\nvoid main(){vec2 p=uOff+aPos/16384.0*uTile;gl_Position=uVP*vec4(p,aH*0.1*uZ,1.0);vCol=aCol;}';
+    const fs='#version 300 es\nprecision mediump float;in vec3 vCol;out vec4 o;\nvoid main(){o=vec4(vCol,1.0);}';
+    const p=gl.createProgram();gl.attachShader(p,bShader(gl,gl.VERTEX_SHADER,vs));gl.attachShader(p,bShader(gl,gl.FRAGMENT_SHADER,fs));
+    gl.bindAttribLocation(p,0,'aPos');gl.bindAttribLocation(p,1,'aH');gl.bindAttribLocation(p,2,'aCol');gl.linkProgram(p);
+    if(!gl.getProgramParameter(p,gl.LINK_STATUS))throw new Error(gl.getProgramInfoLog(p));
+    BL.prog=p;BL.loc={vp:gl.getUniformLocation(p,'uVP'),off:gl.getUniformLocation(p,'uOff'),tile:gl.getUniformLocation(p,'uTile'),z:gl.getUniformLocation(p,'uZ')};
+    bReport('layer gl ready');
+  }
+  function bRemoved(gl){for(const t of BL.tiles.values()){if(t.vao)gl.deleteVertexArray(t.vao);if(t.vbo)gl.deleteBuffer(t.vbo)}BL.tiles.clear();BL.order=[];BL.queue=[];if(BL.prog)gl.deleteProgram(BL.prog);BL.prog=null;BL.gl=null}
+  function bFetch(x,y,key){
+    if(BL.pending.has(key)||BL.pending.size>=6)return;const f=BL.failed.get(key);if(f&&performance.now()-f<30000)return;BL.pending.add(key);
+    fetch('/__iosmaps/bldg/'+BZ+'/'+x+'/'+y).then(r=>{if(!r.ok)throw new Error('HTTP '+r.status);return r.arrayBuffer()})
+      .then(buf=>{BL.pending.delete(key);BL.queue.push({key,buf});nudge()})
+      .catch(e=>{BL.pending.delete(key);BL.failed.set(key,performance.now());bReport('tile '+key+' fail '+(e&&e.message))})}
+  function bUpload(gl){
+    while(BL.queue.length){const {key,buf}=BL.queue.shift();const count=Math.floor(buf.byteLength/12);let vao=null,vbo=null;
+      if(count){vao=gl.createVertexArray();gl.bindVertexArray(vao);vbo=gl.createBuffer();gl.bindBuffer(gl.ARRAY_BUFFER,vbo);gl.bufferData(gl.ARRAY_BUFFER,buf,gl.STATIC_DRAW);
+        gl.enableVertexAttribArray(0);gl.vertexAttribPointer(0,2,gl.SHORT,false,12,0);gl.enableVertexAttribArray(1);gl.vertexAttribPointer(1,1,gl.UNSIGNED_SHORT,false,12,4);
+        gl.enableVertexAttribArray(2);gl.vertexAttribPointer(2,3,gl.UNSIGNED_BYTE,true,12,8)}
+      BL.tiles.set(key,{vao,vbo,count});BL.order.push(key);BL.loaded++;if(BL.loaded<=3||BL.loaded%10===0)bReport('tile '+key+' verts='+count+' loaded='+BL.loaded);
+      while(BL.order.length>64){const old=BL.order.shift();const o=BL.tiles.get(old);if(o){if(o.vao)gl.deleteVertexArray(o.vao);if(o.vbo)gl.deleteBuffer(o.vbo)}BL.tiles.delete(old)}}}
+  function bRender(gl,c){
+    if(!BL.prog)return;
+    const vao0=gl.getParameter(gl.VERTEX_ARRAY_BINDING),buf0=gl.getParameter(gl.ARRAY_BUFFER_BINDING);
+    try{
+      bUpload(gl);
+      const b=c&&c.bounds;if(!b||!b.size||!b.origin)return;const H=b.size.height;if(!(H>0)||H>4/BN)return;  // zoomed out past ~z15: Apple shows no 3D
+      const cx=b.origin.x,cy=b.origin.y,cyUp=1-cy,d=H*0.5/Math.tan(c.fovy/2);
+      const VP=bMul(bPersp(c.fovy,c.aspect,0.15*d,Math.max(2.3*d,600/40075017)),bMul(bMul(bT(0,0,-d),bRX(-c.pitch)),bRZ(c.rotation)));
+      const reach=Math.min(2.3*d+Math.hypot(b.size.width,H)/2,3/BN),r=Math.ceil(reach*BN),tx=Math.floor(cx*BN),ty=Math.floor(cy*BN);
+      const lat=Math.atan(Math.sinh(Math.PI*(1-2*cy)));
+      gl.useProgram(BL.prog);gl.uniformMatrix4fv(BL.loc.vp,false,new Float32Array(VP));gl.uniform1f(BL.loc.tile,1/BN);gl.uniform1f(BL.loc.z,1/(40075016.686*Math.cos(lat)));
+      gl.enable(gl.DEPTH_TEST);gl.depthFunc(gl.LEQUAL);gl.depthMask(true);gl.clear(gl.DEPTH_BUFFER_BIT);gl.disable(gl.CULL_FACE);
+      let drawn=0;
+      for(let dy=-r;dy<=r;dy++)for(let dx=-r;dx<=r;dx++){const x=tx+dx,y=ty+dy;if(y<0||y>=BN)continue;const xx=((x%BN)+BN)%BN,key=xx+'/'+y,t=BL.tiles.get(key);
+        if(!t){bFetch(xx,y,key);continue}if(!t.count)continue;
+        gl.uniform2f(BL.loc.off,x/BN-cx,(1-(y+1)/BN)-cyUp);gl.bindVertexArray(t.vao);gl.drawArrays(gl.TRIANGLES,0,t.count);drawn++}
+      gl.disable(gl.DEPTH_TEST);
+      if(drawn!==BL.drawn){BL.drawn=drawn;bReport('drawn tiles='+drawn+' r='+r+' pitch='+(c.pitch*180/Math.PI).toFixed(1))}
+    }catch(e){if(BL.err++<3)bReport('render error '+(e&&e.message))}
+    finally{gl.bindVertexArray(vao0);gl.bindBuffer(gl.ARRAY_BUFFER,buf0);gl.useProgram(null)}
+  }
+  function installBuildings(m){
+    if(BL.layer)return;if(!window.mapkit||!mapkit.WebGLLayer||!mapkit.MapLayer){bReport('no WebGLLayer api');return}
+    try{BL.layer=new mapkit.WebGLLayer({added:bAdded,removed:bRemoved,render:bRender},{});m.addLayerAbove(BL.layer,mapkit.MapLayer.Buildings);bReport('layer added')}
+    catch(e){BL.layer=null;bReport('layer fail '+(e&&e.message))}
+  }
   function setMapType(type){if(state.map)state.map.mapType=['standard','satellite','hybrid'].includes(type)?type:'standard'}
   // Sheet layout reports obstruction only. Global padding would reposition the live map on close.
   // Explicit setCamera/fitItems consume this value; sheet movement itself has no camera side effects.
@@ -901,7 +991,7 @@ private val CONSUMER_NAV_SCRIPT = """
   function fitItems(){if(!state.map)return;const items=state.routeOverlays.length?state.routeOverlays:state.browseAnnotations.concat((state.browseFavouriteIds||[]).map(id=>state.favouriteAnnotations.get(id)).filter(Boolean));if(items.length)state.map.showItems(items,{animate:true,padding:new mapkit.Padding(100,24,(state.bottomPadding||0)+32,24)})}
   function setCamera(p){if(!state.map||!p)return;setBottomPadding(Number(p.bottomPadding)||state.bottomPadding||0);state.map.setPadding(new mapkit.Padding(0,0,state.bottomPadding,0),false);state.map.setCenterAnimated(new mapkit.Coordinate(p.latitude,p.longitude),!!p.animated);if(Number.isFinite(p.distance))state.map.setCameraDistanceAnimated(p.distance,!!p.animated);if(Number.isFinite(p.rotation))state.map.setRotationAnimated(p.rotation,!!p.animated)}
   function reportReady(){if(state.map)bridge()?.onReady()}
-  function install(){viewport();const m=window.mapkit?.maps?.[0];if(!m){if(++state.attempts<900)requestAnimationFrame(install);else bridge()?.onError('Consumer map','Timed out waiting for maps.apple.com renderer');return}state.map=m;m.isScrollEnabled=true;m.isZoomEnabled=true;m.isRotationEnabled=true;m.showsCompass=mapkit.FeatureVisibility.Visible;m.addEventListener('select',e=>{if(Number.isInteger(e.overlay?.__consumerRouteIndex)){bridge()?.onRoute(e.overlay.__consumerRouteIndex);return}const a=e.annotation||m.selectedAnnotation;if(!a)return;const browse=state.browseAnnotations.includes(a)||state.favouriteAnnotations.get(a.__consumerId)===a;if(a!==state.pin){if(state.pinOwned)releasePin();state.pin=a;state.pinOwned=a===state.appPin}emitSelection(a,urlPlaceId(),30,state.pinOwned?'app-marker':(browse?'apple-browse-marker':'apple-place'))});m.addEventListener('region-change-start',startTracking);m.addEventListener('region-change-end',()=>{stopTracking();publishCamera()});const target=document.querySelector('#shell-map')||document.body;target.addEventListener('pointerdown',e=>{state.pointer={x:e.clientX,y:e.clientY,time:performance.now()};state.gestureSent=false},true);target.addEventListener('pointermove',e=>{if(!state.pointer)return;const d=Math.hypot(e.clientX-state.pointer.x,e.clientY-state.pointer.y);if(d>6&&!state.gestureSent){state.gestureSent=true;bridge()?.onGesture()}},true);target.addEventListener('pointerup',e=>{const p=state.pointer;state.pointer=null;if(!p)return;const d=Math.hypot(e.clientX-p.x,e.clientY-p.y);if(performance.now()-p.time>=500&&d<12){const c=m.convertPointOnPageToCoordinate(new DOMPoint(e.clientX,e.clientY));if(c)bridge()?.onLongPress(JSON.stringify({latitude:c.latitude,longitude:c.longitude}))}},true);bridge()?.onCamera(JSON.stringify({event:'controls',scroll:m.isScrollEnabled,zoom:m.isZoomEnabled,rotation:m.isRotationEnabled,compass:String(m.showsCompass)}));publishCamera();bridge()?.onReady()}
+  function install(){viewport();const m=window.mapkit?.maps?.[0];if(!m){if(++state.attempts<900)requestAnimationFrame(install);else bridge()?.onError('Consumer map','Timed out waiting for maps.apple.com renderer');return}state.map=m;installBuildings(m);m.isScrollEnabled=true;m.isZoomEnabled=true;m.isRotationEnabled=true;m.showsCompass=mapkit.FeatureVisibility.Visible;m.addEventListener('select',e=>{if(Number.isInteger(e.overlay?.__consumerRouteIndex)){bridge()?.onRoute(e.overlay.__consumerRouteIndex);return}const a=e.annotation||m.selectedAnnotation;if(!a)return;const browse=state.browseAnnotations.includes(a)||state.favouriteAnnotations.get(a.__consumerId)===a;if(a!==state.pin){if(state.pinOwned)releasePin();state.pin=a;state.pinOwned=a===state.appPin}emitSelection(a,urlPlaceId(),30,state.pinOwned?'app-marker':(browse?'apple-browse-marker':'apple-place'))});m.addEventListener('region-change-start',startTracking);m.addEventListener('region-change-end',()=>{stopTracking();publishCamera()});const target=document.querySelector('#shell-map')||document.body;target.addEventListener('pointerdown',e=>{state.pointer={x:e.clientX,y:e.clientY,time:performance.now()};state.gestureSent=false},true);target.addEventListener('pointermove',e=>{if(!state.pointer)return;const d=Math.hypot(e.clientX-state.pointer.x,e.clientY-state.pointer.y);if(d>6&&!state.gestureSent){state.gestureSent=true;bridge()?.onGesture()}},true);target.addEventListener('pointerup',e=>{const p=state.pointer;state.pointer=null;if(!p)return;const d=Math.hypot(e.clientX-p.x,e.clientY-p.y);if(performance.now()-p.time>=500&&d<12){const c=m.convertPointOnPageToCoordinate(new DOMPoint(e.clientX,e.clientY));if(c)bridge()?.onLongPress(JSON.stringify({latitude:c.latitude,longitude:c.longitude}))}},true);bridge()?.onCamera(JSON.stringify({event:'controls',scroll:m.isScrollEnabled,zoom:m.isZoomEnabled,rotation:m.isRotationEnabled,compass:String(m.showsCompass)}));publishCamera();bridge()?.onReady()}
   addEventListener('resize',viewport);visualViewport?.addEventListener('resize',viewport);
   window.__consumerNavAdapter={setPin,setBrowsePlaces,setFavouritePlaces,setUserLocation,setNavigationPose,setNavigationManeuver,clearNavigation,setRoutes,clearRoutes,setRouteProgress,setMapType,setPitch,setCamera,setBottomPadding,fitItems,reportReady};
   install();

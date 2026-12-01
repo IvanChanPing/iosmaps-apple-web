@@ -22,6 +22,9 @@ android {
         // Keep the original phone ABI policy for Vela's native libraries.
         ndk { abiFilters += "arm64-v8a" }
     }
+    // Apple 3D buildings (Claude 2026-12-01): native style-73 decoder (app/src/main/cpp, bldg142 from iosmaps-rea renderer-core).
+    ndkVersion = "27.0.12077973"
+    externalNativeBuild { cmake { path = file("src/main/cpp/CMakeLists.txt"); version = "3.22.1" } }
     buildFeatures { compose = true; buildConfig = true }
     compileOptions {
         isCoreLibraryDesugaringEnabled = true
