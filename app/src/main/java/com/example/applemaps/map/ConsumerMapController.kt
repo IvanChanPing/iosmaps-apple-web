@@ -920,7 +920,7 @@ private val CONSUMER_NAV_SCRIPT = """
   addEventListener('pointermove',e=>{if(tg.on&&e.pointerType==='touch'){e.preventDefault();e.stopImmediatePropagation()}},{capture:true,passive:false});
   // 3D buildings (Claude 2026-12-01): Apple style-73 building meshes (AppleBuildingTiles, served at /__iosmaps/bldg/15/x/y)
   // drawn INSIDE Apple's renderer through MapKit's own WebGLLayer, above its Buildings layer. The view matrix is rebuilt from
-  // the layer camera (bounds.origin = map centre, y from north): P(fovy,aspect,.15d,max(2.3d,..)) * T(0,0,-d) * RX(-pitch) *
+  // the layer camera (bounds = unpitched, unrotated canvas rect; origin = left/bottom corner, y from north; measured 2026-12-01): P(fovy,aspect,.15d,max(2.3d,..)) * T(0,0,-d) * RX(-pitch) *
   // RZ(rotation), d = height/2/tan(fovy/2) — checked equal to the renderer's own matrix flat and tilted+rotated (headless).
   // Tiles are positioned relative to the map centre (float precision). GPU uploads happen only inside render(), and the
   // renderer's VAO/buffer bindings are restored afterwards. Vertex = 12 B: int16 x,y (tile units*16384, y up), uint16 height dm,
@@ -963,7 +963,7 @@ private val CONSUMER_NAV_SCRIPT = """
     try{
       bUpload(gl);
       const b=c&&c.bounds;if(!b||!b.size||!b.origin)return;const H=b.size.height;if(!(H>0)||H>4/BN)return;  // zoomed out past ~z15: Apple shows no 3D
-      const cx=b.origin.x,cy=b.origin.y,cyUp=1-cy,d=H*0.5/Math.tan(c.fovy/2);
+      const cx=b.origin.x+b.size.width/2,cy=b.origin.y-H/2,cyUp=1-cy,d=H*0.5/Math.tan(c.fovy/2);  // bounds = unpitched canvas rect: origin = left, BOTTOM edge (y from north)
       const VP=bMul(bPersp(c.fovy,c.aspect,0.15*d,Math.max(2.3*d,600/40075017)),bMul(bMul(bT(0,0,-d),bRX(-c.pitch)),bRZ(c.rotation)));
       const reach=Math.min(2.3*d+Math.hypot(b.size.width,H)/2,3/BN),r=Math.ceil(reach*BN),tx=Math.floor(cx*BN),ty=Math.floor(cy*BN);
       const lat=Math.atan(Math.sinh(Math.PI*(1-2*cy)));
