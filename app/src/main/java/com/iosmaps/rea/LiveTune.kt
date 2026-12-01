@@ -26,4 +26,22 @@ object LiveTune {
     var fieldBorderWidth = 0.75f      // dp, inner search field border
     var fieldBorderTopAlpha = 0.10f   // black at the field's top edge (recessed)
     var fieldBorderBottomAlpha = 0.90f // white at the field's bottom edge (light catch)
+
+    // Place card Hours/Address/About/Reviews look (user 2026-12-01: match applemaps-consumer-nav's LOOK). One rebuild per change.
+    var platterCorner = 16f           // dp, platter + review card corners
+    var platterPad = 20f              // dp, padding inside a platter
+    var platterAlpha = 1.0f           // platter white fill alpha (card body itself is 0.80 white)
+    var platterTitleSize = 24f        // sp, bold "About" / "Ratings & Reviews"
+    var platterLabelSize = 14f        // sp, grey "Hours" / "Address" labels and day names
+    var platterBodySize = 17f         // sp, platter text
+    var platterHoursSize = 15f        // sp, weekly hours times
+    var platterAmPmSize = 13f         // sp, smaller AM/PM
+    var platterDayWidth = 90f         // dp, day-name column
+    var platterAboutLines = 5         // About lines before "More"
+    var platterAboutLineHeight = 22f  // sp
+    var platterCreditSize = 15f       // sp, "More on …"
+    var reviewCardWidth = 240f        // dp
+    var reviewCardHeight = 158f       // dp
+    var reviewTextSize = 15f          // sp
+    var reviewStarSize = 12f          // sp
 }
