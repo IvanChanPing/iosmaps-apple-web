@@ -714,7 +714,7 @@ internal fun PlaceBody(place: PlaceResult, userLocation: Pair<Double, Double>?) 
             BasicText("No photos available", Modifier.padding(16.dp),
                 style = TextStyle(fontFamily = MapsTypography.family, color = ChromeGlass.gray, fontSize = 13.sp))
         }
-        d?.source?.let { ApplePlaceSections(it) }
+        d?.source?.let { ApplePlaceSections(it, onDirections = { DiagLog.post("place directions (address)"); Directions.open(place) }) }
         Spacer(Modifier.height(ChromeGlass.pillHeight + 32.dp)) // room for the floating pill
     }
 }
