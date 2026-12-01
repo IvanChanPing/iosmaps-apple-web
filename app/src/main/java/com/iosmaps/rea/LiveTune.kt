@@ -15,4 +15,14 @@ object LiveTune {
     var pitchMinZoom = 0f
     var pitchAnimMs = 400
     var buildings3d = false
+
+    // Satellite chrome (user 2026-12-01 iOS screenshot): over satellite/hybrid the search bar, 2D/3D, binoculars and
+    // right pill use dark glass + white glyphs; the inner search field has its own thin border in both modes.
+    var darkGlassFill = 0.38f         // black body alpha of dark glass
+    var darkGlyphAlpha = 0.92f        // white 2D/3D text + binoculars + map-mode icon on dark glass
+    var darkPlaceholderAlpha = 0.70f  // white magnifier / "Maps" / mic / avatar on the dark search bar
+    var darkFieldFill = 0.14f         // white alpha of the inner search field on the dark bar
+    var fieldBorderWidth = 0.75f      // dp, inner search field border
+    var fieldBorderLightAlpha = 0.08f // black border alpha on the light map
+    var fieldBorderDarkAlpha = 0.30f  // white border alpha on satellite
 }

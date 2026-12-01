@@ -108,6 +108,8 @@ import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.unit.lerp
+import androidx.compose.ui.graphics.lerp
+import androidx.compose.foundation.border
 import androidx.compose.foundation.layout.ime
 import androidx.compose.foundation.layout.imePadding
 import androidx.compose.ui.layout.onGloballyPositioned
@@ -700,10 +702,10 @@ private fun FloatingControls(
         // floatingControlsPill — screenshot layout: ONE tall white capsule, map mode on top, location below,
         // thin divider between (recording). Geometry not REA-traced.
         Column(
-            modifier.glass(RoundedCornerShape(Decided.controlButton / 2)), // liquid-glass look (IosChrome)
+            modifier.glass(RoundedCornerShape(Decided.controlButton / 2), dark = if (MapChromeState.satellite) 1f else 0f), // liquid-glass look (IosChrome); dark on satellite
             horizontalAlignment = Alignment.CenterHorizontally,
         ) {
-            ControlButton(mapMode.icon, Verified.controlTint, onMapModeTap, "Map modes: ${mapMode.title}", Color.Transparent, enabled)
+            ControlButton(mapMode.icon, chromeGlyph(MapChromeState.satellite, Verified.controlTint), onMapModeTap, "Map modes: ${mapMode.title}", Color.Transparent, enabled)
             Box(Modifier.width(ExtrasProvisional.pillDividerWidth).height(0.5.dp).background(ExtrasProvisional.dividerColor))
             ControlButton(locationState.icon, Verified.userLocationTint, onLocationTap, "Center on your location", Color.Transparent, enabled)
         }
@@ -778,6 +780,8 @@ private fun HomeCardFrame(
         enabled = enabled, query = query, searching = searching, onClose = onClose,
         topCorner = topCorner, bottomCorner = bottomCorner,
         glassFill = if (shot) ChromeGlass.fill + (1f - ChromeGlass.fill) * progress else null,
+        // satellite: dark only as the floating bar; turns back to white glass as the sheet grows toward medium.
+        dark = if (shot && MapChromeState.satellite) 1f - toMedium else 0f,
         bottomSafeOffset = if (shot) bottomSafeOffset * progress else bottomSafeOffset,
         onHeaderMeasured = onHeaderMeasured, pillReady = pillReady,
         headroom = if (shot) (9f * toMedium).dp else 0.dp,
@@ -815,6 +819,7 @@ private fun HomeCard(
     topCorner: Dp,
     bottomCorner: Dp,
     glassFill: Float?, // null = opaque REA card; else glass body alpha
+    dark: Float, // 0..1 satellite dark-glass amount for the floating search bar
     bottomSafeOffset: Dp,
     onHeaderMeasured: (Int) -> Unit,
     headroom: Dp,
@@ -833,9 +838,10 @@ private fun HomeCard(
         else -> "home"
     }
     val shape = RoundedCornerShape(topStart = topCorner, topEnd = topCorner, bottomStart = bottomCorner, bottomEnd = bottomCorner)
+    val barDark = if (place != null) 0f else dark // place header keeps its light look
     Column(
         modifier
-            .then(if (glassFill != null) Modifier.glass(shape, glassFill) else Modifier.clip(shape).background(Provisional.cardColor))
+            .then(if (glassFill != null) Modifier.glass(shape, glassFill, barDark) else Modifier.clip(shape).background(Provisional.cardColor))
             .padding(bottom = bottomSafeOffset)
             .consumeWindowInsets(PaddingValues(bottom = bottomSafeOffset)),
     ) {
@@ -846,10 +852,10 @@ private fun HomeCard(
                 Box(Modifier.onSizeChanged { onHeaderMeasured(it.height) }) {
                     // X stays while there is text/results, so a picked result can be cleared after the keyboard closes.
                     if (place != null) PlaceHeader(place, onClose = { if (enabled) PlaceSearch.deselect() }) // share · name/category · X
-                    else SearchHeader(query, searching || query.isNotEmpty(), onQueryChange, onSearchFocused, onClose, enabled)
+                    else SearchHeader(query, searching || query.isNotEmpty(), onQueryChange, onSearchFocused, onClose, enabled, barDark)
                 }
             }
-            SheetGrabber(Modifier.align(Alignment.TopCenter)) // grab line on the top edge; gains clearance as headroom grows (HomeExtras)
+            SheetGrabber(Modifier.align(Alignment.TopCenter), barDark) // grab line on the top edge; gains clearance as headroom grows (HomeExtras)
         }
         // HomeListRootController section order: FeatureDiscovery, Suggestions, Favorites(Places), Recents,
         // Collections(Your Guides), CuratedCollections, Footer. FeatureDiscovery/Suggestions/CuratedCollections
@@ -903,7 +909,10 @@ private fun HomeCard(
  * Verification: original font glyph masks and source syntax checked; Android/IME appearance open.
  */
 @Composable
-private fun SearchHeader(query: String, searching: Boolean, onQueryChange: (String) -> Unit, onSearchFocused: () -> Unit, onClose: () -> Unit, enabled: Boolean) {
+private fun SearchHeader(query: String, searching: Boolean, onQueryChange: (String) -> Unit, onSearchFocused: () -> Unit, onClose: () -> Unit, enabled: Boolean, dark: Float = 0f) {
+    // Satellite (dark > 0): white-ish glyphs/text, lighter field, own border (user 2026-12-01 iOS screenshot). Values: LiveTune.
+    val hintColor = lerp(Verified.placeholderColor, Color.White.copy(alpha = LiveTune.darkPlaceholderAlpha), dark)
+    val fieldShape = if (DevFlags.screenshotLayout) CircleShape else RoundedCornerShape(Verified.searchFieldCorner)
     // Contract: enabled follows the home-card input owner; disabled text cannot focus/edit/submit,
     // and rekeying the tap handler cancels an in-flight field gesture. Appearance stays unchanged.
     val context = LocalContext.current
@@ -920,8 +929,10 @@ private fun SearchHeader(query: String, searching: Boolean, onQueryChange: (Stri
             Modifier
                 .weight(1f)
                 .height(if (DevFlags.screenshotLayout) 36.dp else Provisional.searchFieldHeight)
-                .clip(if (DevFlags.screenshotLayout) CircleShape else RoundedCornerShape(Verified.searchFieldCorner)) // capsule field (recording)
-                .background(Provisional.searchFieldColor)
+                .clip(fieldShape) // capsule field (recording)
+                .background(lerp(Provisional.searchFieldColor, Color.White.copy(alpha = LiveTune.darkFieldFill), dark))
+                // searchFieldBorder — the inner field has its own thin rim (user 2026-12-01)
+                .border(LiveTune.fieldBorderWidth.dp, lerp(Color.Black.copy(alpha = LiveTune.fieldBorderLightAlpha), Color.White.copy(alpha = LiveTune.fieldBorderDarkAlpha), dark), fieldShape)
                 .padding(horizontal = if (DevFlags.screenshotLayout) 12.dp else 8.dp)
                 // tap (not drag) on the field → onSearchFocused even when focus never left it
                 .pointerInput(enabled) {
@@ -936,7 +947,7 @@ private fun SearchHeader(query: String, searching: Boolean, onQueryChange: (Stri
             Image(
                 painterResource(R.drawable.sf_magnifyingglass), contentDescription = null,
                 modifier = Modifier.height(Provisional.magnifier),
-                colorFilter = ColorFilter.tint(Verified.placeholderColor),
+                colorFilter = ColorFilter.tint(hintColor),
             )
             Spacer(Modifier.width(6.dp))
             BasicTextField(
@@ -944,7 +955,7 @@ private fun SearchHeader(query: String, searching: Boolean, onQueryChange: (Stri
                 enabled = enabled,
                 onValueChange = onQueryChange,
                 singleLine = true,
-                textStyle = TextStyle(fontFamily = MapsTypography.family, color = Color.Black, fontSize = Provisional.placeholderSize),
+                textStyle = TextStyle(fontFamily = MapsTypography.family, color = lerp(Color.Black, Color.White, dark), fontSize = Provisional.placeholderSize),
                 modifier = Modifier.weight(1f).onFocusChanged { if (it.isFocused) onSearchFocused() },
                 keyboardOptions = KeyboardOptions(imeAction = ImeAction.Search),
                 keyboardActions = KeyboardActions(onSearch = {
@@ -957,7 +968,7 @@ private fun SearchHeader(query: String, searching: Boolean, onQueryChange: (Stri
                         if (query.isEmpty()) {
                             BasicText(
                                 Verified.placeholder,
-                                style = TextStyle(fontFamily = MapsTypography.family, color = Verified.placeholderColor, fontSize = Provisional.placeholderSize),
+                                style = TextStyle(fontFamily = MapsTypography.family, color = hintColor, fontSize = Provisional.placeholderSize),
                             )
                         }
                         inner()
@@ -965,7 +976,7 @@ private fun SearchHeader(query: String, searching: Boolean, onQueryChange: (Stri
                 },
             )
             Spacer(Modifier.width(6.dp))
-            SearchMicButton(onText = onQueryChange) // searchFieldMic — grey microphone at the field's right end (HomeExtras)
+            SearchMicButton(onText = onQueryChange, tint = hintColor) // searchFieldMic — grey microphone at the field's right end (HomeExtras)
         }
         Spacer(Modifier.width(Provisional.profileGap))
         // searchAccessoryFade — existing avatar and X share the right-hand slot; no body is duplicated.
@@ -983,7 +994,7 @@ private fun SearchHeader(query: String, searching: Boolean, onQueryChange: (Stri
             Image(
                 painterResource(R.drawable.sf_person_crop_circle), contentDescription = null,
                 modifier = Modifier.size(if (DevFlags.screenshotLayout) 30.dp else Verified.profileSymbol),
-                colorFilter = ColorFilter.tint(Verified.systemGray),
+                colorFilter = ColorFilter.tint(lerp(Verified.systemGray, Color.White.copy(alpha = LiveTune.darkPlaceholderAlpha), dark)),
             )
         }
         }

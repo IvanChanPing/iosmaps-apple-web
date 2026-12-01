@@ -196,6 +196,8 @@ class MainActivity : ComponentActivity() {
      * Contract: satellite labels choose hybrid; unsupported layers never show a fake enabled state.
      * Verification: donor method/source checked, device appearance pending. */
     private fun applyMapMode() {
+        MapChromeState.satellite = mapMode == MapMode.Satellite // dark glass chrome over imagery (satellite + hybrid)
+        DiagLog.post("map mode=$mapMode labels=$labelsOn satelliteChrome=${MapChromeState.satellite}")
         map.setMapType(if (mapMode == MapMode.Satellite) if (labelsOn) "hybrid" else "satellite" else "standard")
     }
 
