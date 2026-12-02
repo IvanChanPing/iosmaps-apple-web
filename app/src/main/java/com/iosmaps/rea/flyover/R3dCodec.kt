@@ -1005,10 +1005,15 @@ object R3dCodec {
         return extents[0]
     }
 
-    /** Georeference: row-major R (9) then ECEF translation (3). */
+    /** Purpose: recover the row-major R (9) and ECEF translation (3) from old and current R3D tiles.
+     * Invocation: AppleFlyoverSource decodes each nonempty height layer before placing its mesh and splats.
+     * Contract: the five-byte georeference prefix is shared by the old six-byte and current v1490 layouts;
+     * reject truncated, nonfinite, nonrotation or non-Earth transforms before using any coordinate.
+     * Verification: one live v1490 tile and two saved older tiles each had one matching prefix and valid doubles;
+     * Android build and device rendering remain unverified. */
     fun georeference(blob: ByteArray): DoubleArray {
         if (!isR3d(blob) || blob.size < 180) fail("Not Apple Maps R3D")
-        val mark = byteArrayOf(1, 1, 1, 0, 1, 0x6a)
+        val mark = byteArrayOf(1, 1, 0, 1, 0x6a)
         val offset = indexOf(blob, mark, 0)
         if (offset < 0) fail("R3D georeference marker not located")
         val start = offset + mark.size
