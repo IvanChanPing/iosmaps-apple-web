@@ -75,6 +75,7 @@ internal val FLYOVER_WEB_SCRIPT = """
       this.wanted=new Map();this.visible=[];this.jobs=[];this.retired=[];this.gpuBytes=0;this.readyBytes=0;
       this.active=false;this.generation=0;this.lastFrame=null;this.lastPlan=0;this.lastSummary=0;
       this.velocity=[0,0];this.move=null;this.program=null;this.splatProgram=null;this.retryTimer=0;
+      this.datum=null;
       this.stats={uploads:0,uploadedBytes:0,submittedSplats:0,meshMs:0,splatMs:0,uploadMs:0,cacheHits:0,preparedHits:0};
       this.queries=[];this.timer=null;this.lastQuery=0;
     }
@@ -113,7 +114,7 @@ internal val FLYOVER_WEB_SCRIPT = """
       for(const t of this.tiles.values())this.free(gl,t);this.tiles.clear();this.collect(gl);
       if(this.program)gl.deleteProgram(this.program);if(this.splatProgram)gl.deleteProgram(this.splatProgram);
       for(const q of this.queries)gl.deleteQuery(q.query);this.queries=[];
-      this.program=null;this.splatProgram=null;this.timer=null;this.gpuBytes=0;
+      this.program=null;this.splatProgram=null;this.timer=null;this.gpuBytes=0;this.datum=null;
     }
     compile(gl,vs,fs) {
       const shaders=[];let program=null;
@@ -131,19 +132,19 @@ internal val FLYOVER_WEB_SCRIPT = """
       if(this.program){gl.deleteProgram(this.program);this.program=null;}
       const prefix='#version 300 es\n';
       this.program=this.compile(gl,prefix+`layout(location=0) in vec3 aPos;layout(location=1) in vec2 aUv;
-        uniform mat4 uVP;uniform vec2 uOff;uniform float uScale;out vec2 vUv;
-        void main(){gl_Position=uVP*vec4(uOff+aPos.xy*uScale,aPos.z*uScale,1.0);vUv=aUv;}`,
+        uniform mat4 uVP;uniform vec2 uOff;uniform float uScale;uniform float uHeight;out vec2 vUv;
+        void main(){gl_Position=uVP*vec4(uOff+aPos.xy*uScale,(aPos.z+uHeight)*uScale,1.0);vUv=aUv;}`,
         prefix+`precision mediump float;in vec2 vUv;uniform sampler2D uTex;out vec4 color;
         void main(){color=vec4(texture(uTex,vec2(vUv.x,1.0-vUv.y)).rgb,1.0);}`);
       this.splatProgram=this.compile(gl,prefix+`layout(location=0) in vec3 aPos;layout(location=1) in vec4 aCol;
-        uniform mat4 uVP;uniform vec2 uOff;uniform float uScale;out vec4 vCol;out vec3 vBary;
-        void main(){gl_Position=uVP*vec4(uOff+aPos.xy*uScale,aPos.z*uScale,1.0);int k=gl_VertexID%3;
+        uniform mat4 uVP;uniform vec2 uOff;uniform float uScale;uniform float uHeight;out vec4 vCol;out vec3 vBary;
+        void main(){gl_Position=uVP*vec4(uOff+aPos.xy*uScale,(aPos.z+uHeight)*uScale,1.0);int k=gl_VertexID%3;
         vBary=vec3(k==0?1.0:0.0,k==1?1.0:0.0,k==2?1.0:0.0);vCol=aCol;}`,
         prefix+`precision highp float;in vec4 vCol;in vec3 vBary;out vec4 color;
         void main(){float p=vBary.x*vBary.y*vBary.z;if(p<=0.0||vCol.a<=0.0)discard;
         color=vec4(vCol.rgb,min(0.99,vCol.a*p*81.0));}`);
       const locations=p=>({vp:gl.getUniformLocation(p,'uVP'),off:gl.getUniformLocation(p,'uOff'),
-        scale:gl.getUniformLocation(p,'uScale'),texture:gl.getUniformLocation(p,'uTex')});
+        scale:gl.getUniformLocation(p,'uScale'),height:gl.getUniformLocation(p,'uHeight'),texture:gl.getUniformLocation(p,'uTex')});
       this.meshLoc=locations(this.program);this.splatLoc=locations(this.splatProgram);
       this.timer=this.env.debug?gl.getExtension('EXT_disjoint_timer_query_webgl2'):null;
     }
@@ -244,7 +245,7 @@ internal val FLYOVER_WEB_SCRIPT = """
     }
     allocate(gl,entry,meta) {
       this.reserve(gl,meta.bytes);
-      const tile={id:entry.id,key:entry.key,lat:meta.lat,lon:meta.lon,parts:[],splat:null,bytes:meta.bytes,ready:false,used:performance.now(),freed:false};
+      const tile={id:entry.id,key:entry.key,lat:meta.lat,lon:meta.lon,ground:meta.ground,parts:[],splat:null,bytes:meta.bytes,ready:false,used:performance.now(),freed:false};
       entry.tile=tile;this.tiles.set(tile.id,tile);
       return tile;
     }
@@ -272,11 +273,11 @@ internal val FLYOVER_WEB_SCRIPT = """
       if(response.headers.get('X-Flyover-Prepared')==='hit')this.stats.preparedHits++;
       const reader=new TileReader(response,()=>this.valid(entry));
       try {
-        const header=new DataView((await reader.read(40)).buffer);
-        if(header.getUint32(0,true)!==0x31574c46||header.getUint32(4,true)!==1)throw Error('Unsupported Flyover tile format');
+        const header=new DataView((await reader.read(48)).buffer);
+        if(header.getUint32(0,true)!==0x31574c46||header.getUint32(4,true)!==2)throw Error('Unsupported Flyover tile format');
         const count=header.getUint32(24,true),splats=header.getUint32(28,true),bytes=header.getUint32(32,true)+header.getUint32(36,true)*4294967296;
-        const meta={lat:header.getFloat64(8,true),lon:header.getFloat64(16,true),splats,bytes,parts:[]};
-        if(!Number.isFinite(meta.lat)||!Number.isFinite(meta.lon)||!Number.isSafeInteger(bytes)||bytes>LIMITS.gpu||splats%3)throw Error('Invalid Flyover tile metadata');
+        const meta={lat:header.getFloat64(8,true),lon:header.getFloat64(16,true),ground:header.getFloat64(40,true),splats,bytes,parts:[]};
+        if(!Number.isFinite(meta.lat)||!Number.isFinite(meta.lon)||!Number.isFinite(meta.ground)||!Number.isSafeInteger(bytes)||bytes>LIMITS.gpu||splats%3)throw Error('Invalid Flyover tile metadata');
         // Height identities use eight bits at z17, expanded by at most8 at supported z20: at most2048 parts.
         if(count>2048)throw Error('Invalid Flyover part count');
         const info=new DataView((await reader.read(count*12)).buffer);
@@ -320,10 +321,28 @@ internal val FLYOVER_WEB_SCRIPT = """
       this.stats.uploadedBytes+=bytes;this.stats.uploadMs+=performance.now()-start;
       if(this.jobs.length)this.requestFrame();
     }
+    // Purpose/Invocation: Claude prJQ's shared height reference, latched before both draw passes.
+    // Contract: pick the nearest drawn tile in tile-size units, favouring finer LOD at equal distance;
+    // retain it until the target moves5km. One datum applies to every tile, including cached ancestors.
+    // Visual: remove vertical steps between neighbours/LODs without shifting each tile independently.
+    // Verification: real tile ground/vertex accounting and actual WebGL shader checks; phone UI separate.
+    latchDatum(frame,tiles) {
+      const lat=Math.atan(Math.sinh(Math.PI*(2*frame.cyUp-1)))*180/Math.PI,lon=frame.cx*360-180;
+      const mLon=111320*Math.cos(lat*Math.PI/180),relatchMeters=5000;
+      if(this.datum&&Math.hypot((lat-this.datum.lat)*111320,wrap((lon-this.datum.lon)/360)*360*mLon)<relatchMeters)return;
+      let best=null,score=Infinity;
+      for(const tile of tiles){
+        const meters=40075016.686*Math.cos(lat*Math.PI/180)/2**tile.key.z;
+        const candidate=Math.hypot((tile.lat-lat)*111320,wrap((tile.lon-lon)/360)*360*mLon)/meters-tile.key.z*0.001;
+        if(candidate<score){score=candidate;best=tile;}
+      }
+      if(best)this.datum={ground:best.ground,lat,lon};
+    }
     uniformTile(gl,loc,frame,tile) {
       const yUp=1-(1-Math.log(Math.tan(Math.PI/4+tile.lat*Math.PI/360))/Math.PI)/2;
       gl.uniform2f(loc.off,wrap((tile.lon+180)/360-frame.cx),yUp-frame.cyUp);
       gl.uniform1f(loc.scale,1/(40075016.686*Math.cos(tile.lat*Math.PI/180)));
+      gl.uniform1f(loc.height,this.datum?tile.ground-this.datum.ground:0);
     }
     beginQuery(gl,kind,now) {
       if(!this.timer||this.queries.length>=8||now-this.lastQuery<1000)return null;
@@ -341,7 +360,7 @@ internal val FLYOVER_WEB_SCRIPT = """
     render(gl,frame,now) {
       if(!this.active)return;
       this.initialize(gl);this.plan(frame,now);this.pump();this.uploads(gl);
-      const tiles=this.drawList();gl.enable(gl.DEPTH_TEST);gl.depthFunc(gl.LEQUAL);gl.depthMask(true);
+      const tiles=this.drawList();this.latchDatum(frame,tiles);gl.enable(gl.DEPTH_TEST);gl.depthFunc(gl.LEQUAL);gl.depthMask(true);
       gl.clearDepth(1);gl.clear(gl.DEPTH_BUFFER_BIT);gl.disable(gl.CULL_FACE);gl.disable(gl.BLEND);
       gl.useProgram(this.program);gl.uniformMatrix4fv(this.meshLoc.vp,false,new Float32Array(frame.vp));
       gl.activeTexture(gl.TEXTURE0);gl.uniform1i(this.meshLoc.texture,0);

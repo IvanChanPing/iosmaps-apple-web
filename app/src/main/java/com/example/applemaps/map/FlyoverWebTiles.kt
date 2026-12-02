@@ -32,8 +32,10 @@ import java.util.concurrent.Semaphore
  * Release diagnostics remain disabled by BuildConfig.DEBUG and the existing DiagLog gate.
  * Verification: format/source checks precede GitHub compilation; Android HEIC/UI acceptance is separate.
  *
- * Binary contract (little endian): FLW1 magic, version=1, centre latitude/longitude f64,
- * part count u32, splat vertex count u32, GPU byte estimate u64 (40 bytes total).
+ * Binary contract (little endian): FLW1 magic, version=2, centre latitude/longitude f64,
+ * part count u32, splat vertex count u32, GPU byte estimate u64, tile ground f64 (48 bytes total).
+ * Ground is retained for the shared height datum. Versioned keys prevent reuse of old ground-less files;
+ * both old and new files remain inside the same bounded disk LRU.
  * Then count/width/height u32 for each part; then each part's count*20 mesh bytes and width*height*4
  * straight RGBA8 pixels; finally splatCount*16 original triangle-vertex bytes. No Google alignment shift.
  */
@@ -77,7 +79,7 @@ internal class FlyoverWebTiles(context: Context) {
             checkWanted(key)
             synchronized(locks[(key.hashCode() and Int.MAX_VALUE) % locks.size]) {
                 checkWanted(key)
-                val cached = File(directory, key.replace('/', '_') + ".bin")
+                val cached = File(directory, key.replace('/', '_') + "_height2.bin")
                 if (cached.isFile) {
                     cached.setLastModified(System.currentTimeMillis())
                     return stream(cached, false, true)
@@ -163,6 +165,7 @@ internal class FlyoverWebTiles(context: Context) {
      * Preserve donor UV orientation and splat ordering; bitmap is always recycled in finally.
      * Verification: explicit format/accounting review; Android decoder comparison remains an acceptance gate. */
     private fun writeTile(file: File, key: String, tile: AppleFlyoverSource.Tile) {
+        if (!tile.ground.isFinite()) throw IOException("Invalid Flyover ground datum")
         val dimensions = tile.parts.map { part ->
             val options = BitmapFactory.Options().apply { inJustDecodeBounds = true; inScaled = false }
             BitmapFactory.decodeByteArray(part.heic, 0, part.heic.size, options)
@@ -181,9 +184,9 @@ internal class FlyoverWebTiles(context: Context) {
                 width = maxOf(1, width / 2); height = maxOf(1, height / 2)
             }
         }
-        val header = ByteBuffer.allocate(40 + tile.parts.size * 12).order(ByteOrder.LITTLE_ENDIAN)
-        header.putInt(0x31574c46).putInt(1).putDouble(tile.centreLat).putDouble(tile.centreLon)
-            .putInt(tile.parts.size).putInt(tile.splatVerts).putLong(gpuBytes)
+        val header = ByteBuffer.allocate(48 + tile.parts.size * 12).order(ByteOrder.LITTLE_ENDIAN)
+        header.putInt(0x31574c46).putInt(2).putDouble(tile.centreLat).putDouble(tile.centreLon)
+            .putInt(tile.parts.size).putInt(tile.splatVerts).putLong(gpuBytes).putDouble(tile.ground)
         tile.parts.forEachIndexed { index, part ->
             header.putInt(part.count).putInt(dimensions[index].first).putInt(dimensions[index].second)
         }

@@ -602,9 +602,13 @@ class ConsumerMapController(private val context: Context) : LocationListener {
             return !request.url.isAllowedConsumerPage()
         }
 
-        // Tilt: serve Apple's renderer with the 2D/3D patch (TiltRendererPatch). Runs on the WebView network thread.
+        // Purpose/Invocation: patch bootstrap imagery limits and tilt resources on WebView network threads.
+        // Contract: bootstrap data is not cached; all tile requests keep Apple's original source and credentials.
+        // Verification/Visual: live satellite/hybrid pinch and imagery checked; native delivery compiled on GitHub.
         override fun shouldInterceptRequest(view: WebView, request: WebResourceRequest): WebResourceResponse? =
             when {
+                request.method == "GET" && SatelliteZoomConfiguration.matches(request.url) ->
+                    SatelliteZoomConfiguration.response(request.url.toString(), request.requestHeaders)
                 TiltRendererPatch.isRenderer(request.url) -> TiltRendererPatch.response(request.url.toString(), request.requestHeaders)
                 request.url.host == "maps.apple.com" && request.url.path?.startsWith("/__iosmaps/bldg/") == true -> buildingTileResponse(request.url)
                 request.url.host == "maps.apple.com" && request.url.path?.startsWith("/__iosmaps/flyover/") == true -> flyoverTiles().response(request.url)
@@ -1140,8 +1144,8 @@ private val CONSUMER_NAV_SCRIPT = """
   function reportReady(){if(state.map)bridge()?.onReady()}
   // Purpose/Invocation: allow closer pinch zoom whenever the consumer map attaches, including reloads.
   // Contract: use MapKit's supported zero minimum; retain its renderer clamp and default maximum distance.
-  // Visual: standard maps reach zoom24 instead of21; satellite/hybrid retain their imagery-source ceiling19.
-  // Verification: live camera-range probe reaches24; touch pinch/mode checks cover the retained raster limits.
+  // Visual: maps reach zoom24; the native bootstrap adapter also enables Apple's higher-zoom imagery sources.
+  // Verification: live touch pinch reaches24 with fresh satellite/hybrid imagery requests and zoom-out checks.
   function install(){viewport();const m=window.mapkit?.maps?.[0];if(!m){if(++state.attempts<900)requestAnimationFrame(install);else bridge()?.onError('Consumer map','Timed out waiting for maps.apple.com renderer');return}state.map=m;m.cameraZoomRange=new mapkit.CameraZoomRange({minCameraDistance:0});installBuildings(m);m.isScrollEnabled=true;m.isZoomEnabled=true;m.isRotationEnabled=true;m.showsCompass=mapkit.FeatureVisibility.Visible;m.addEventListener('select',e=>{if(Number.isInteger(e.overlay?.__consumerRouteIndex)){bridge()?.onRoute(e.overlay.__consumerRouteIndex);return}const a=e.annotation||m.selectedAnnotation;if(!a)return;const browse=state.browseAnnotations.includes(a)||state.favouriteAnnotations.get(a.__consumerId)===a;if(a!==state.pin){if(state.pinOwned)releasePin();state.pin=a;state.pinOwned=a===state.appPin}emitSelection(a,urlPlaceId(),30,state.pinOwned?'app-marker':(browse?'apple-browse-marker':'apple-place'))});m.addEventListener('region-change-start',startTracking);m.addEventListener('region-change-end',()=>{stopTracking();publishCamera()});const target=document.querySelector('#shell-map')||document.body;target.addEventListener('pointerdown',e=>{state.pointer={x:e.clientX,y:e.clientY,time:performance.now()};state.gestureSent=false},true);target.addEventListener('pointermove',e=>{if(!state.pointer)return;const d=Math.hypot(e.clientX-state.pointer.x,e.clientY-state.pointer.y);if(d>6&&!state.gestureSent){state.gestureSent=true;bridge()?.onGesture()}},true);target.addEventListener('pointerup',e=>{const p=state.pointer;state.pointer=null;if(!p)return;const d=Math.hypot(e.clientX-p.x,e.clientY-p.y);if(performance.now()-p.time>=500&&d<12){const c=m.convertPointOnPageToCoordinate(new DOMPoint(e.clientX,e.clientY));if(c)bridge()?.onLongPress(JSON.stringify({latitude:c.latitude,longitude:c.longitude}))}},true);bridge()?.onCamera(JSON.stringify({event:'controls',scroll:m.isScrollEnabled,zoom:m.isZoomEnabled,rotation:m.isRotationEnabled,compass:String(m.showsCompass)}));publishCamera();bridge()?.onReady()}
   addEventListener('resize',viewport);visualViewport?.addEventListener('resize',viewport);
   window.__consumerNavAdapter={setPin,setBrowsePlaces,setFavouritePlaces,setUserLocation,setNavigationPose,setNavigationManeuver,clearNavigation,setRoutes,clearRoutes,setRouteProgress,setMapType,setPitch,setBuildings3DEnabled,setRenderingActive,setCamera,setBottomPadding,fitItems,reportReady};

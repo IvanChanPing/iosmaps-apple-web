@@ -46,8 +46,10 @@ class AppleFlyoverSource(private val cacheDir: File, private val log: (String) -
 
     class Part(val verts: FloatArray, val count: Int, val heic: ByteArray)
     /** splats: count*3 corners x 16 bytes (3 f32 east/north/h little-endian + RGBA u8). */
+    // Purpose/Contract: retain the ellipsoid ground removed from vertices so every renderer can use one shared datum.
+    // Invocation: loadTile -> prepared stream -> mesh/splat draw. Verification: real-tile height accounting and CI.
     class Tile(val centreLat: Double, val centreLon: Double, val parts: List<Part>, val splats: ByteArray, val splatVerts: Int,
-               val heights: List<Int>, val layers: List<Int>)
+               val heights: List<Int>, val layers: List<Int>, val ground: Double)
 
     private val rng = SecureRandom()
     private val fetchPool = Executors.newFixedThreadPool(8) { r -> Thread(r, "flyover-apple").apply { isDaemon = true } }
@@ -265,7 +267,7 @@ class AppleFlyoverSource(private val cacheDir: File, private val log: (String) -
             }
         }
         if (parts.isEmpty() && verts == 0) return null
-        return Tile(clat, clon, parts, sb.array(), verts, hs, layers.map { it.first })
+        return Tile(clat, clon, parts, sb.array(), verts, hs, layers.map { it.first }, ground)
     }
 
     private fun frac(v: Float): Float { val f = v - Math.floor(v.toDouble()).toFloat(); return if (f >= 1f) 0f else f }
