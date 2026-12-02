@@ -618,7 +618,11 @@ class ConsumerMapController(private val context: Context) : LocationListener {
         }
 
         override fun onPageFinished(view: WebView, url: String?) {
-            if (url?.let(Uri::parse)?.isAllowedConsumerPage() == true) view.evaluateJavascript(FLYOVER_WEB_SCRIPT + "\n" + CONSUMER_NAV_SCRIPT, null)
+            // Purpose/Invocation: connect native map controls after the consumer page finishes loading.
+            // Contract: terminate the Flyover IIFE before the adapter IIFE; a newline alone chains calls.
+            // Visual: adapter readiness clears Loading Apple Maps and hides duplicate website controls.
+            // Verification: exercise the joined scripts on live Maps, including repeated injection and tilt.
+            if (url?.let(Uri::parse)?.isAllowedConsumerPage() == true) view.evaluateJavascript(FLYOVER_WEB_SCRIPT + "\n;\n" + CONSUMER_NAV_SCRIPT, null)
         }
 
         override fun onReceivedError(view: WebView, request: WebResourceRequest, error: WebResourceError) {
