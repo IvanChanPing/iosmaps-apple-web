@@ -133,7 +133,7 @@ internal val FLYOVER_WEB_SCRIPT = """
       this.advancedSeen=false;this.shownAt=new Map();this.underOf=new Map();this.prevDraw=[];
       this.datum=NaN;this.datumX=0;this.datumY=0;
       this.stats={uploads:0,uploadedBytes:0,submittedSplats:0,meshMs:0,splatMs:0,uploadMs:0,cacheHits:0,preparedHits:0};
-      this.queries=[];this.timer=null;this.lastQuery=0;
+      this.queries=[];this.timer=null;this.lastQuery=0;this.summarySeq=0;
     }
     static saveState(gl) { return saveState(gl); }
     static restoreState(gl,state,clearDepth) { restoreState(gl,state,clearDepth); }
@@ -788,11 +788,19 @@ internal val FLYOVER_WEB_SCRIPT = """
           this.prevDraw=tiles;if(this.targets)this.freeTargets(gl);}
         if(!quality&&this.advancedFailed){this.advancedFailed=false;this.env.recovered();}
       }
+      // Purpose: deliver complete frame metrics through the existing bounded auto-upload path.
+      // Contract: one compact JSON record fits the native 300-character cap after its prefixes. Keys are:
+      // m mode, t tiles, g groups, s splats, sp/sr sort pending/requests, gm/fm GPU/FBO MB,
+      // f fade, um/mm/sm/rm upload/mesh/splat/resolve ms, u uploads, j jobs, p pending.
+      // Debug-only collection never runs on release builds; phone delivery unverified.
       if(this.env.debug&&now-this.lastSummary>=2000){this.lastSummary=now;this.pollQueries(gl);
-        this.env.report(JSON.stringify({...this.stats,mode:advanced?'grouped':'direct',fading,
-          sortPending:[...this.tiles.values()].filter(t=>t.splat?.pending).length,
-          gpuBytes:this.gpuBytes,targetBytes:this.targets?.bytes||0,readyBytes:this.readyBytes,
-          tiles:tiles.length,pending:this.pending.size,jobs:this.jobs.length}));
+        const seq=++this.summarySeq,ms=x=>Math.round((x||0)*100)/100;
+        this.env.report(JSON.stringify({kind:'frame',seq,m:advanced?'grouped':'direct',t:tiles.length,
+          g:this.stats.groupItems||0,s:this.stats.submittedSplats,
+          sp:[...this.tiles.values()].filter(t=>t.splat?.pending).length,sr:this.stats.sortRequests||0,
+          gm:ms(this.gpuBytes/1e6),fm:ms((this.targets?.bytes||0)/1e6),f:fading,
+          um:ms(this.stats.uploadMs),mm:ms(this.stats.meshMs),sm:ms(this.stats.splatMs),
+          rm:ms(this.stats.resolveMs),u:this.stats.uploads,j:this.jobs.length,p:this.pending.size}));
         this.stats.uploads=0;this.stats.uploadedBytes=0;this.stats.uploadMs=0;this.stats.sortRequests=0;
       }
     }

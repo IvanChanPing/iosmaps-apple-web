@@ -4,6 +4,7 @@ import android.content.Context
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.net.Uri
+import android.os.SystemClock
 import android.webkit.WebResourceResponse
 import com.iosmaps.rea.BuildConfig
 import com.iosmaps.rea.DiagLog
@@ -21,6 +22,7 @@ import java.nio.ByteBuffer
 import java.nio.ByteOrder
 import java.util.concurrent.CancellationException
 import java.util.concurrent.Semaphore
+import java.util.concurrent.atomic.AtomicLong
 
 /**
  * Purpose: reuse the phone-direct R3D source in the existing WebView's GL context.
@@ -46,6 +48,7 @@ internal class FlyoverWebTiles(context: Context, private val onRulesChanged: () 
     private val slots = Semaphore(2, true)
     private val locks = Array(64) { Any() }
     private val cacheLock = Any()
+    private val lastPrepareLogMs = AtomicLong(-1)
     @Volatile private var wanted: Set<String> = emptySet()
     @Volatile private var closed = false
 
@@ -113,7 +116,18 @@ internal class FlyoverWebTiles(context: Context, private val onRulesChanged: () 
                         }
                         val result = stream(file, uncached)
                         trim(file)
-                        if (BuildConfig.DEBUG) DiagLog.post("flyover prepare key=$key bytes=${file.length()} ms=${(System.nanoTime() - started) / 1_000_000}")
+                        // Purpose: retain one real preparation timing without overrunning the shared collector's
+                        // 120-request/minute client gate. Invocation: successful prepared-file publication.
+                        // Contract: -1 marks the first sample; elapsedRealtime is monotonic since boot, then
+                        // one atomic winner per remote WEB_PREP_LOG_MS interval (minimum 1s), debug only.
+                        // Failures still report through the existing error path. Phone delivery unverified.
+                        if (BuildConfig.DEBUG) {
+                            val nowMs = SystemClock.elapsedRealtime()
+                            val last = lastPrepareLogMs.get()
+                            val interval = FlyoverRules.long("WEB_PREP_LOG_MS", 5000).coerceAtLeast(1000)
+                            if ((last < 0 || nowMs - last >= interval) && lastPrepareLogMs.compareAndSet(last, nowMs))
+                                DiagLog.post("flyover prepare key=$key bytes=${file.length()} ms=${(System.nanoTime() - started) / 1_000_000}")
+                        }
                         return result
                     } catch (error: Exception) {
                         temporary.delete()
