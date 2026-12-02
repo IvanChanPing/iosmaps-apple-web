@@ -448,7 +448,10 @@ fun MainScreen(
                 focus.clearFocus()
             }
         }
-        BackHandler(enabled = modePickerOpen || searching || PlaceSearch.selectedId != null || cardState.targetValue == HomeCardDetent.Large) {
+        // Purpose/Invocation: Android Back dismisses a selected place, then any expanded search sheet before exit.
+        // Contract: include the medium/results detent after X; the collapsed home state keeps normal Activity Back.
+        // Visual/Verification: selection closes first, results collapse next; callback/state paths source-reviewed.
+        BackHandler(enabled = modePickerOpen || searching || PlaceSearch.selectedId != null || cardState.targetValue != restDetent) {
             if (modePickerOpen) modePickerOpen = false
             else if (DevFlags.placeInSheet && PlaceSearch.selectedId != null) PlaceSearch.deselect() // back to results (previous build)
             else collapse()

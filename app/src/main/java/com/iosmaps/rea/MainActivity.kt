@@ -142,6 +142,10 @@ class MainActivity : ComponentActivity() {
             else if (places.isNotEmpty()) map.fitItems()
         }
         PlaceSearch.onCleared = { map.clearBrowsePlaces(); map.setPin(null, false, Color.Red, null, "") }
+        // Purpose/Invocation: in-sheet X/Back deselection must reach the same renderer as full search close.
+        // Contract: clear only selection; keep browse/favourite markers. Activity teardown releases this callback.
+        // Visual/Verification: map highlight clears; live adapter clear checked, native button path source-reviewed.
+        PlaceSearch.onDeselected = { map.setPin(null, false, Color.Red, null, "") }
         PlaceSearch.onPlaceSelected = { place ->
             val coordinate = MapCoordinate(place.lat, place.lon)
             map.centerOn(coordinate, zoom = 16.0)
@@ -369,7 +373,7 @@ class MainActivity : ComponentActivity() {
         weatherDisposed = true; weatherGeneration++
         if (PlaceSearch.userProvider === cachedUserProvider) {
             PlaceSearch.userProvider = { null }; PlaceSearch.biasProvider = { null }
-            PlaceSearch.onResultsShown = {}; PlaceSearch.onPlaceSelected = {}; PlaceSearch.onCleared = {}
+            PlaceSearch.onResultsShown = {}; PlaceSearch.onPlaceSelected = {}; PlaceSearch.onDeselected = {}; PlaceSearch.onCleared = {}
             Directions.onRoutesChanged = {}
             MapChromeState.onCompassTap = {}; MapChromeState.onPitchTap = {}; MapChromeState.onRecenterTap = {}
         }

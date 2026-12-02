@@ -881,6 +881,23 @@ private val CONSUMER_NAV_SCRIPT = """
   `;
   document.head.appendChild(style);
 
+  // Purpose/Invocation: native Look Around owns panoramas; disconnect the hidden website preview at startup.
+  // Contract: its custom-element disconnect lifecycle removes map listeners and releases its renderer.
+  // CSS hiding alone leaves its place-selection handler active and disables map scrolling during preview load.
+  // Observe late website insertion too; document teardown owns the observer, with no polling or gesture override.
+  // Visual/Verification: preserve selected POIs while touch-dragging; live Maps selection/drag/deselect exercised.
+  const webLookAroundTag = 'look-around-view-element';
+  function disconnectWebLookAround(root){
+    if(root.nodeType!==1)return;
+    if(root.matches(webLookAroundTag))root.remove();
+    else root.querySelectorAll(webLookAroundTag).forEach(view=>view.remove());
+  }
+  const webLookAroundObserver = new MutationObserver(records=>{
+    records.forEach(record=>record.addedNodes.forEach(disconnectWebLookAround));
+  });
+  webLookAroundObserver.observe(document.documentElement,{childList:true,subtree:true});
+  disconnectWebLookAround(document.documentElement);
+
   function viewport(){
     const h=innerHeight+'px';
     [document.documentElement,document.body,document.querySelector('#shell-wrapper'),document.querySelector('#shell-map')].filter(Boolean).forEach(e=>{e.style.setProperty('height',h,'important');e.style.setProperty('min-height',h,'important')});

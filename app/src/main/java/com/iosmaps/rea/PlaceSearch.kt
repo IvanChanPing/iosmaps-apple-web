@@ -63,11 +63,16 @@ object PlaceSearch {
     var userProvider: () -> Pair<Double, Double>? = { null }
     var onResultsShown: (List<PlaceResult>) -> Unit = {}
     var onPlaceSelected: (PlaceResult) -> Unit = {}
+    var onDeselected: () -> Unit = {}
     var onCleared: () -> Unit = {}
     val selectedPlace: PlaceResult? get() = selectedId?.let { id -> results.firstOrNull { it.id == id } }
 
     fun init(context: Context) { appCtx = context.applicationContext }
-    fun deselect() { selectedId = null }
+    /** Purpose/Invocation: X and Back dismiss the native card and the renderer's selected annotation together.
+     * Contract: invalidate pending place lookup before notifying the map; retain the result list for returning.
+     * Visual: selected highlight disappears while results remain. Verification: map clear tested live;
+     * native X/Back callback wiring reviewed, Android UI acceptance separate. */
+    fun deselect() { generation++; selectedId = null; status = null; onDeselected() }
     private fun result(id: String, p: com.example.applemaps.map.Place) =
         PlaceResult(id, p.name, p.address.takeIf { it.isNotBlank() }, p.category, p.lat, p.lon)
 
