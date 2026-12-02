@@ -1,13 +1,16 @@
 # Purpose: compile the checked-out Android source on GitHub and retain an installable APK.
-# Invocation: every push to main, plus Actions > Build APK > Run workflow.
-# Contract: pinned runtimes, existing signing identity, non-debuggable release with bundled Baseline Profiles.
-# Validation: YAML/shell/source checks locally; a real Actions run is required for CI acceptance.
+# Invocation: every push to main, a Flyover test-branch push, plus Actions > Build APK > Run workflow.
+# Contract: pinned runtimes and existing signing identity. Main publishes a non-debuggable release with
+# bundled Baseline Profiles; codex/flyover-flw2 builds a debug-only test artifact with the existing
+# bounded, automatic diagnostics uploader. The test branch never publishes a release.
+# Validation: YAML/shell/source checks precede a real GitHub Actions run; phone UI remains separate.
 name: Build APK
 
 on:
   push:
     branches:
       - main
+      - codex/flyover-flw2
   workflow_dispatch:
     inputs:
       publish_release:
@@ -73,35 +76,50 @@ jobs:
           (cd vendor/Vela && grep -E '  (app/src/main/assets/flock_cameras.bin|docs/screenshots/(01-map|08-map-light).png)$' ../../vela-upstream.sha256 | sha256sum --check -)
 
       - name: Compile APK
-        run: ./gradlew --no-daemon --max-workers=2 -Pkotlin.compiler.execution.strategy=in-process :app:assembleRelease
+        run: |
+          if [[ "$GITHUB_REF_NAME" == "codex/flyover-flw2" ]]; then
+            ./gradlew --no-daemon --max-workers=2 -Pkotlin.compiler.execution.strategy=in-process :app:assembleDebug
+          else
+            ./gradlew --no-daemon --max-workers=2 -Pkotlin.compiler.execution.strategy=in-process :app:assembleRelease
+          fi
 
       - name: Verify and stage APK
         run: |
           set -euo pipefail
-          cp app/build/outputs/apk/release/app-release.apk iosmaps-apple-web-release.apk
-          "$ANDROID_HOME/build-tools/36.0.0/apksigner" verify --print-certs iosmaps-apple-web-release.apk
-          "$ANDROID_HOME/build-tools/36.0.0/aapt" dump badging iosmaps-apple-web-release.apk > "$RUNNER_TEMP/apk-badging.txt"
-          grep "package: name='com.iosmaps.appleweb'" "$RUNNER_TEMP/apk-badging.txt"
-          if grep -q '^application-debuggable' "$RUNNER_TEMP/apk-badging.txt"; then
-            echo 'Release APK is debuggable'; exit 1
+          if [[ "$GITHUB_REF_NAME" == "codex/flyover-flw2" ]]; then
+            name=iosmaps-apple-web-debug.apk
+            cp app/build/outputs/apk/debug/app-debug.apk "$name"
+          else
+            name=iosmaps-apple-web-release.apk
+            cp app/build/outputs/apk/release/app-release.apk "$name"
           fi
-          # ProfileInstaller needs this compiled asset; a dependency alone is insufficient.
-          unzip -p iosmaps-apple-web-release.apk assets/dexopt/baseline.prof > "$RUNNER_TEMP/baseline.prof"
-          test -s "$RUNNER_TEMP/baseline.prof"
-          sha256sum iosmaps-apple-web-release.apk > iosmaps-apple-web-release.apk.sha256
+          "$ANDROID_HOME/build-tools/36.0.0/apksigner" verify --print-certs "$name"
+          "$ANDROID_HOME/build-tools/36.0.0/aapt" dump badging "$name" > "$RUNNER_TEMP/apk-badging.txt"
+          grep "package: name='com.iosmaps.appleweb'" "$RUNNER_TEMP/apk-badging.txt"
+          if [[ "$GITHUB_REF_NAME" == "codex/flyover-flw2" ]]; then
+            grep -q '^application-debuggable' "$RUNNER_TEMP/apk-badging.txt"
+          else
+            if grep -q '^application-debuggable' "$RUNNER_TEMP/apk-badging.txt"; then
+              echo 'Release APK is debuggable'; exit 1
+            fi
+            # ProfileInstaller needs this compiled asset; a dependency alone is insufficient.
+            unzip -p "$name" assets/dexopt/baseline.prof > "$RUNNER_TEMP/baseline.prof"
+            test -s "$RUNNER_TEMP/baseline.prof"
+          fi
+          sha256sum "$name" > "$name.sha256"
 
       - name: Upload APK artifact
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: maps-web-${{ github.run_number }}
           path: |
-            iosmaps-apple-web-release.apk
-            iosmaps-apple-web-release.apk.sha256
+            iosmaps-apple-web-*.apk
+            iosmaps-apple-web-*.apk.sha256
           if-no-files-found: error
           compression-level: 0
 
       - name: Publish release
-        if: ${{ github.event_name == 'push' || inputs.publish_release }}
+        if: ${{ github.ref_name == 'main' && (github.event_name == 'push' || inputs.publish_release) }}
         env:
           GH_TOKEN: ${{ github.token }}
         run: |

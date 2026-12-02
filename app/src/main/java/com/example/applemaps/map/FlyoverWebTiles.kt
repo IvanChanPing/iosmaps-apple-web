@@ -8,6 +8,7 @@ import android.webkit.WebResourceResponse
 import com.iosmaps.rea.BuildConfig
 import com.iosmaps.rea.DiagLog
 import com.iosmaps.rea.flyover.AppleFlyoverSource
+import com.iosmaps.rea.flyover.FlyoverRules
 import org.json.JSONArray
 import java.io.BufferedOutputStream
 import java.io.ByteArrayInputStream
@@ -32,19 +33,32 @@ import java.util.concurrent.Semaphore
  * Release diagnostics remain disabled by BuildConfig.DEBUG and the existing DiagLog gate.
  * Verification: format/source checks precede GitHub compilation; Android HEIC/UI acceptance is separate.
  *
- * Binary contract (little endian): FLW1 magic, version=1, centre latitude/longitude f64,
- * part count u32, splat vertex count u32, GPU byte estimate u64 (40 bytes total).
- * Then count/width/height u32 for each part; then each part's count*20 mesh bytes and width*height*4
- * straight RGBA8 pixels; finally splatCount*16 original triangle-vertex bytes. No Google alignment shift.
+ * Binary contract (little endian): FLW2 magic, version=2, centre latitude/longitude/ground f64,
+ * part/splat/group counts u32, flags=0 u32, GPU byte estimate u64 (56 bytes total).
+ * Then count/width/height u32 for each part and six f32 for each splat group; then each part's
+ * count*20 mesh bytes and width*height*4 straight RGBA8 pixels; finally splatCount*16 original corners.
+ * Groups retain their original height-layer range and alpha constants; no Google alignment shift.
+ * The remote rule refresh requests one repaint after activation; it never blocks the WebView bridge.
  */
-internal class FlyoverWebTiles(context: Context) {
+internal class FlyoverWebTiles(context: Context, private val onRulesChanged: () -> Unit) {
     private val source = AppleFlyoverSource(context.cacheDir) { if (BuildConfig.DEBUG) DiagLog.post(it) }
-    private val directory = File(context.cacheDir, "flyover-web-v1").apply { mkdirs() }
+    private val directory = File(context.cacheDir, "flyover-web-v2").apply { mkdirs() }
     private val slots = Semaphore(2, true)
     private val locks = Array(64) { Any() }
     private val cacheLock = Any()
     @Volatile private var wanted: Set<String> = emptySet()
     @Volatile private var closed = false
+
+    /** Purpose: load the box off-switch once while leaving tile preparation and map startup nonblocking.
+     * Invocation: the first requested Flyover tile constructs this lazy source.
+     * Contract: callback fires only while this source is open; caller dispatches the repaint on the UI thread.
+     * Verification: source/lifecycle review; phone callback timing remains unverified. */
+    init {
+        FlyoverRules.refreshOnce(context.filesDir) { status ->
+            if (BuildConfig.DEBUG) DiagLog.post(status)
+            if (!closed) onRulesChanged()
+        }
+    }
 
     /** Purpose: reject obsolete decode results without cancelling useful raw-body caching.
      * Invocation: the JS scheduler publishes its current visible/ancestor/preload keys.
@@ -160,8 +174,8 @@ internal class FlyoverWebTiles(context: Context) {
     /** Purpose: prepare the exact donor geometry and decoded atlas once for repeated GPU residency.
      * Invocation: response after raw decode, holding one preparation slot.
      * Contract: getPixels returns non-premultiplied sRGB ARGB; serialize explicit RGBA channel bytes.
-     * Preserve donor UV orientation and splat ordering; bitmap is always recycled in finally.
-     * Verification: explicit format/accounting review; Android decoder comparison remains an acceptance gate. */
+     * Preserve donor UV orientation and layer-group ordering; bitmap is always recycled in finally.
+     * Verification: exact FLW2 wire/count checks; Android WebView decoding remains an acceptance gate. */
     private fun writeTile(file: File, key: String, tile: AppleFlyoverSource.Tile) {
         val dimensions = tile.parts.map { part ->
             val options = BitmapFactory.Options().apply { inJustDecodeBounds = true; inScaled = false }
@@ -171,7 +185,18 @@ internal class FlyoverWebTiles(context: Context) {
             options.outWidth to options.outHeight
         }
         if (tile.splats.size.toLong() != tile.splatVerts * 16L || tile.splatVerts % 3 != 0) throw IOException("Invalid splat vertex count")
-        var gpuBytes = tile.splats.size.toLong()
+        if (!tile.ground.isFinite() || tile.splatGroups.size % 6 != 0) throw IOException("Invalid splat group metadata")
+        var next = 0
+        for (i in tile.splatGroups.indices step 6) {
+            val g = tile.splatGroups
+            if (!g[i].isFinite() || g[i] <= 0f || !g[i + 1].isFinite() || g[i + 1] <= 0f ||
+                !g[i + 2].isFinite() || g[i + 2] != next.toFloat() || !g[i + 3].isFinite() ||
+                g[i + 3] <= 0f || g[i + 3] % 3f != 0f || g[i + 3] > tile.splatVerts - next || !g[i + 4].isFinite() ||
+                !g[i + 5].isFinite() || g[i + 4] > g[i + 5]) throw IOException("Invalid splat group range")
+            next += g[i + 3].toInt()
+        }
+        if (next != tile.splatVerts) throw IOException("Splat groups do not cover the tile")
+        var gpuBytes = tile.splats.size.toLong() + tile.splatVerts * 4L
         tile.parts.forEachIndexed { index, part ->
             gpuBytes += part.count * 20L
             var (width, height) = dimensions[index]
@@ -181,12 +206,13 @@ internal class FlyoverWebTiles(context: Context) {
                 width = maxOf(1, width / 2); height = maxOf(1, height / 2)
             }
         }
-        val header = ByteBuffer.allocate(40 + tile.parts.size * 12).order(ByteOrder.LITTLE_ENDIAN)
-        header.putInt(0x31574c46).putInt(1).putDouble(tile.centreLat).putDouble(tile.centreLon)
-            .putInt(tile.parts.size).putInt(tile.splatVerts).putLong(gpuBytes)
+        val header = ByteBuffer.allocate(56 + tile.parts.size * 12 + tile.splatGroups.size * 4).order(ByteOrder.LITTLE_ENDIAN)
+        header.putInt(0x32574c46).putInt(2).putDouble(tile.centreLat).putDouble(tile.centreLon).putDouble(tile.ground)
+            .putInt(tile.parts.size).putInt(tile.splatVerts).putInt(tile.splatGroups.size / 6).putInt(0).putLong(gpuBytes)
         tile.parts.forEachIndexed { index, part ->
             header.putInt(part.count).putInt(dimensions[index].first).putInt(dimensions[index].second)
         }
+        for (value in tile.splatGroups) header.putFloat(value)
         BufferedOutputStream(file.outputStream(), 65_536).use { output ->
             output.write(header.array())
             tile.parts.forEachIndexed { index, part ->

@@ -45,9 +45,15 @@ import kotlin.math.sqrt
 class AppleFlyoverSource(private val cacheDir: File, private val log: (String) -> Unit) {
 
     class Part(val verts: FloatArray, val count: Int, val heic: ByteArray)
-    /** splats: count*3 corners x 16 bytes (3 f32 east/north/h little-endian + RGBA u8). */
+    /** Purpose: carry every splat height layer without a shader uniform-array cap.
+     * Invocation: FlyoverWebTiles writes this into the versioned WebView stream after source.loadTile.
+     * Contract: splats retain 16-byte xyz/RGBA corners; groups are six floats each:
+     * c, rounded alphaPreFactor, firstVert, vertCount, zMin and zMax relative to ground.
+     * Verification: current v1490 shading layout was read; WebView/device render remains unverified. */
     class Tile(val centreLat: Double, val centreLon: Double, val parts: List<Part>, val splats: ByteArray, val splatVerts: Int,
-               val heights: List<Int>, val layers: List<Int>)
+               val splatGroups: FloatArray, val ground: Double, val heights: List<Int>, val layers: List<Int>)
+    private class Layer(val geo: DoubleArray, val mesh: R3dCodec.Mesh?, val heic: List<ByteArray>,
+                        val soup: R3dCodec.Soup, val shading: FloatArray?)
 
     private val rng = SecureRandom()
     private val fetchPool = Executors.newFixedThreadPool(8) { r -> Thread(r, "flyover-apple").apply { isDaemon = true } }
@@ -196,11 +202,13 @@ class AppleFlyoverSource(private val cacheDir: File, private val log: (String) -
         val mLon = 111320.0 * cos(Math.toRadians(clat))
         val parts = ArrayList<Part>()
         val splatChunks = ArrayList<FloatArray>(); val splatColours = ArrayList<ByteArray>()
+        val groups = ArrayList<FloatArray>()
         var ground = Double.NaN
         val decoded = layers.map { (_, raw) ->
             val s = R3dCodec.dissect(raw)
             val heic = R3dCodec.findHeicPayloads(raw)
-            Triple(R3dCodec.georeference(raw), R3dCodec.decodeMesh(raw, s, heic.firstOrNull()) to heic, R3dCodec.decodeSoup(raw, s))
+            Layer(R3dCodec.georeference(raw), R3dCodec.decodeMesh(raw, s, heic.firstOrNull()), heic,
+                R3dCodec.decodeSoup(raw, s), R3dCodec.splatShading(raw))
         }
         fun enu(g: DoubleArray, p: FloatArray): DoubleArray {      // xyz local (count*3) -> east,north,h (count*3)
             val out = DoubleArray(p.size)
@@ -219,11 +227,13 @@ class AppleFlyoverSource(private val cacheDir: File, private val log: (String) -
             }
             return out
         }
-        for ((g, meshHeic, soup) in decoded) {
-            val (mesh, heic) = meshHeic
+        for (layer in decoded) {
+            val g = layer.geo; val mesh = layer.mesh; val heic = layer.heic; val soup = layer.soup
+            var zMin = Double.POSITIVE_INFINITY; var zMax = Double.NEGATIVE_INFINITY
             if (mesh != null && heic.isNotEmpty()) {
                 val e = enu(g, mesh.positions)
                 if (ground.isNaN()) ground = percentile2(DoubleArray(e.size / 3) { e[3 * it + 2] })
+                for (i in 0 until e.size / 3) { zMin = minOf(zMin, e[3 * i + 2]); zMax = maxOf(zMax, e[3 * i + 2]) }
                 val v = FloatArray(mesh.faces.size * 5)
                 for (c in mesh.faces.indices) {
                     val p = mesh.faces[c]; val t = mesh.uvIndices[c]
@@ -248,7 +258,15 @@ class AppleFlyoverSource(private val cacheDir: File, private val log: (String) -
                     for (j in 0 until 9) pos[9 * k + j] = e[9 * i + j].toFloat()
                     System.arraycopy(rgba, 4 * i, col, 4 * k, 4)
                 }
-                splatChunks.add(pos); splatColours.add(col)
+                if (keep.isNotEmpty()) {
+                    for (i in 0 until pos.size / 3) { zMin = minOf(zMin, pos[3 * i + 2].toDouble()); zMax = maxOf(zMax, pos[3 * i + 2].toDouble()) }
+                    val sh = layer.shading?.takeIf { it[0].isFinite() && it[1].isFinite() && it[0] > 0f && it[0] <= 16f && it[1] > 0f }
+                        ?: throw IOException("Missing splat shading constants in $z/$x/$y")
+                    val first = splatChunks.sumOf { it.size / 3 }
+                    groups.add(floatArrayOf(toHalf(sh[0]), toHalf(Math.pow(sh[1].toDouble(), sh[0].toDouble()).toFloat()),
+                        first.toFloat(), (pos.size / 3).toFloat(), zMin.toFloat(), zMax.toFloat()))
+                    splatChunks.add(pos); splatColours.add(col)
+                }
             }
         }
         if (ground.isNaN()) {
@@ -256,6 +274,7 @@ class AppleFlyoverSource(private val cacheDir: File, private val log: (String) -
             if (hs2.isEmpty()) return null
             ground = percentile2(hs2.toDoubleArray())
         }
+        for (group in groups) { group[4] = (group[4] - ground).toFloat(); group[5] = (group[5] - ground).toFloat() }
         val verts = splatChunks.sumOf { it.size / 3 }
         val sb = java.nio.ByteBuffer.allocate(verts * 16).order(java.nio.ByteOrder.LITTLE_ENDIAN)
         for ((pos, col) in splatChunks.zip(splatColours)) {
@@ -265,7 +284,19 @@ class AppleFlyoverSource(private val cacheDir: File, private val log: (String) -
             }
         }
         if (parts.isEmpty() && verts == 0) return null
-        return Tile(clat, clon, parts, sb.array(), verts, hs, layers.map { it.first })
+        return Tile(clat, clon, parts, sb.array(), verts,
+            groups.fold(FloatArray(0)) { all, group -> all + group }, ground, hs, layers.map { it.first })
+    }
+
+    /** Purpose: match Metal half precision for the two splat alpha constants.
+     * Invocation: loadTile records each layer's c and alphaPreFactor before WebGL upload.
+     * Contract: ties round to even within the normal half range; values outside it stay unchanged.
+     * Verification: source formula and existing Google Flyover oracle checks; WebView pixels remain unverified. */
+    private fun toHalf(v: Float): Float {
+        val bits = v.toRawBits(); val magnitude = bits and 0x7fffffff
+        if (magnitude < 0x38800000 || magnitude > 0x477fefff) return v
+        val rounded = magnitude + 0xfff + ((magnitude ushr 13) and 1)
+        return Float.fromBits((bits and Int.MIN_VALUE) or (rounded and 0x7fffe000))
     }
 
     private fun frac(v: Float): Float { val f = v - Math.floor(v.toDouble()).toFloat(); return if (f >= 1f) 0f else f }

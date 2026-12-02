@@ -35,6 +35,7 @@ import com.iosmaps.rea.R
 import com.iosmaps.rea.DiagLog
 import com.iosmaps.rea.PlaceResult
 import com.iosmaps.rea.RouteOption
+import com.iosmaps.rea.flyover.FlyoverRules
 import org.json.JSONArray
 import org.json.JSONObject
 import kotlin.math.cos
@@ -108,7 +109,13 @@ class ConsumerMapController(private val context: Context) : LocationListener {
     var onPitchChanged: (Double, Boolean) -> Unit = { _, _ -> }
     private var desiredPitch = 0.0
     private var desiredBuildings = false
-    private val flyoverStore = lazy { FlyoverWebTiles(context.applicationContext) }
+    /** Purpose: deliver a remote Flyover quality switch without blocking map creation.
+     * Invocation: first JS tile plan constructs FlyoverWebTiles; rule refresh asks the live map to repaint.
+     * Contract: the callback only posts to the UI thread, checks disposal, and respects paused rendering.
+     * Verification: source callback/bridge checks; device WebView switch remains unverified. */
+    private val flyoverStore = lazy { FlyoverWebTiles(context.applicationContext) {
+        main.post { if (!disposed && resumed && ready) webView?.evaluateJavascript("window.__consumerNavAdapter?.refreshFlyoverConfig?.()", null) }
+    } }
     /** A network/bridge callback racing destruction must not leave a newly initialized loader alive. */
     private fun flyoverTiles(): FlyoverWebTiles = flyoverStore.value.also { if (disposed) it.close() }
     var onRouteSelected: (Int) -> Unit = {}
@@ -135,10 +142,15 @@ class ConsumerMapController(private val context: Context) : LocationListener {
         gestureCallback = {}
     }
 
+    /** Purpose: restore the current remote Flyover snapshot after a paused WebView resumes.
+     * Invocation: Activity onResume. Contract: the JS refresh runs only when the adapter is ready;
+     * initial page readiness also refreshes, covering a rules response that arrived while paused.
+     * Verification: lifecycle/source review; phone resume remains unverified. */
     fun onResume() {
         resumed = true
         if (webView == null && container != null) recreateRenderer() else webView?.onResume()
         call("setRenderingActive", "true")
+        call("refreshFlyoverConfig")
         updateLocationSubscription()
     }
 
@@ -668,19 +680,34 @@ class ConsumerMapController(private val context: Context) : LocationListener {
             if (!disposed && resumed) flyoverTiles().updatePlan(raw)
         }
         @JavascriptInterface fun diagnosticsEnabled(): Boolean = BuildConfig.DEBUG
-        /** Clear only our geometry error after tile readiness or switching3D off; preserve base-renderer errors. */
+        /** Purpose: give the web renderer one bounded snapshot of its remote switch and timing values.
+         * Invocation: adapter initialization and a single refresh after FlyoverRules finishes loading.
+         * Contract: read one volatile map; no network/disk work. Render reads its JS copy without a synchronous
+         * bridge call on each frame (Android WebView bridge contract). Unknown keys are never exposed.
+         * Verification: official Android JS bridge return/threading docs; phone delivery remains unverified. */
+        @JavascriptInterface fun flyoverConfig(): String {
+            val tune = FlyoverRules.current.tune
+            val result = JSONObject().put("WEB_FLYOVER_V2", if (tune["WEB_FLYOVER_V2"]?.toInt() == 1) 1 else 0)
+            for (key in listOf("WEB_FADE_MS", "WEB_SORT_REL", "WEB_SORT_ANGLE_RAD", "WEB_SORT_DATUM_M", "DATUM_RELATCH_M")) {
+                tune[key]?.let { result.put(key, it) }
+            }
+            return result.toString()
+        }
+        /** Clear only our geometry or detailed-render fallback error after recovery or switching3D off. */
         @JavascriptInterface fun onGeometryReady() = main.post {
             val error = rendererState.value as? ConsumerRendererState.Error
-            if (!disposed && ready && error?.title in setOf("3D imagery unavailable", "3D rendering unavailable")) rendererState.value = ConsumerRendererState.Ready
+            if (!disposed && ready && error?.title in setOf("3D imagery unavailable", "3D rendering unavailable", "3D detail unavailable")) rendererState.value = ConsumerRendererState.Ready
         }
-        // Purpose: readiness is idempotent for a live document. Repeated page-finished callbacks must
-        // not replay an old camera target after a user pan/search close. A real load resets ready.
-        // Verification: existing repeated-ready device logs and source checks; updated UI pending.
+        // Purpose: readiness is idempotent for a live document; also refresh the current Flyover rule snapshot.
+        // Contract: repeated page-finished callbacks cannot replay an old camera target; the first ready event
+        // covers a remote rule result arriving during adapter install. A real load resets ready.
+        // Verification: existing repeated-ready source checks; new rule timing on phone remains unverified.
         @JavascriptInterface fun onReady() = main.post {
             if (disposed || ready) return@post
             ready = true
             rendererState.value = ConsumerRendererState.Ready
             syncDesiredState()
+            call("refreshFlyoverConfig")
             DiagLog.log("CONSUMERMAP", "event=ready")
         }
 
@@ -1013,9 +1040,20 @@ private val CONSUMER_NAV_SCRIPT = """
   // u8 face, u8 0, u8 r,g,b, u8 0. Logs go to Android via bridge onBuildings (DiagLog event=buildings).
   const BZ = 15, BN = 1 << BZ;
   const BL = {gl:null, prog:null, loc:null, tiles:new Map(), order:[], queue:[], pending:new Map(), failed:new Map(), layer:null, drawn:-1, loaded:0, err:0, upload:null, bytes:0, readyBytes:0, wanted:new Set(), mode:null};
+  // Purpose: pay the synchronous Android WebView bridge cost once per rules update, never on a render callback.
+  // Invocation: adapter install and the native rules-loaded repaint callback. Contract: malformed/missing JSON
+  // selects direct Flyover; only finite numeric tune values override local defaults. Phone delivery unverified.
+  function readFlyoverConfig(){try{return JSON.parse(bridge()?.flyoverConfig?.()||'{}')}catch(e){return {}}}
+  let flyoverConfig=readFlyoverConfig();
+  function refreshFlyoverConfig(){flyoverConfig=readFlyoverConfig();nudge()}
   const FL = new IosFlyoverRenderer({requestFrame:nudge,plan:keys=>bridge()?.onFlyoverPlan(JSON.stringify(keys)),
+    qualityEnabled:()=>flyoverConfig.WEB_FLYOVER_V2===1,
+    tune:(key,def)=>Number.isFinite(flyoverConfig[key])?flyoverConfig[key]:def,
     debug:!!bridge()?.diagnosticsEnabled(),report:message=>bReport('flyover '+message),
-    error:message=>{if(FL.lastError!==message){FL.lastError=message;bReport(message);if(!FL.drawList().length)bridge()?.onError('3D imagery unavailable','Check your connection or reload the map.')}},
+    error:message=>{if(FL.lastError!==message){FL.lastError=message;bReport(message);
+      if(message.startsWith('Flyover grouped')||message.startsWith('Flyover offscreen')||message.startsWith('Flyover Worker'))
+        bridge()?.onError('3D detail unavailable','Showing standard 3D imagery on this device.');
+      else if(!FL.drawList().length)bridge()?.onError('3D imagery unavailable','Check your connection or reload the map.')}},
     recovered:()=>{if(FL.lastError){FL.lastError='';bridge()?.onGeometryReady()}}});
   function bReport(msg){if(!FL.env.debug)return;try{bridge()?.onBuildings(String(msg).slice(0,300))}catch(e){}}
   function bMul(a,b){const o=new Array(16);for(let i=0;i<4;i++)for(let j=0;j<4;j++){let s=0;for(let k=0;k<4;k++)s+=a[k*4+j]*b[i*4+k];o[i*4+j]=s}return o}
@@ -1140,7 +1178,7 @@ private val CONSUMER_NAV_SCRIPT = """
   function reportReady(){if(state.map)bridge()?.onReady()}
   function install(){viewport();const m=window.mapkit?.maps?.[0];if(!m){if(++state.attempts<900)requestAnimationFrame(install);else bridge()?.onError('Consumer map','Timed out waiting for maps.apple.com renderer');return}state.map=m;installBuildings(m);m.isScrollEnabled=true;m.isZoomEnabled=true;m.isRotationEnabled=true;m.showsCompass=mapkit.FeatureVisibility.Visible;m.addEventListener('select',e=>{if(Number.isInteger(e.overlay?.__consumerRouteIndex)){bridge()?.onRoute(e.overlay.__consumerRouteIndex);return}const a=e.annotation||m.selectedAnnotation;if(!a)return;const browse=state.browseAnnotations.includes(a)||state.favouriteAnnotations.get(a.__consumerId)===a;if(a!==state.pin){if(state.pinOwned)releasePin();state.pin=a;state.pinOwned=a===state.appPin}emitSelection(a,urlPlaceId(),30,state.pinOwned?'app-marker':(browse?'apple-browse-marker':'apple-place'))});m.addEventListener('region-change-start',startTracking);m.addEventListener('region-change-end',()=>{stopTracking();publishCamera()});const target=document.querySelector('#shell-map')||document.body;target.addEventListener('pointerdown',e=>{state.pointer={x:e.clientX,y:e.clientY,time:performance.now()};state.gestureSent=false},true);target.addEventListener('pointermove',e=>{if(!state.pointer)return;const d=Math.hypot(e.clientX-state.pointer.x,e.clientY-state.pointer.y);if(d>6&&!state.gestureSent){state.gestureSent=true;bridge()?.onGesture()}},true);target.addEventListener('pointerup',e=>{const p=state.pointer;state.pointer=null;if(!p)return;const d=Math.hypot(e.clientX-p.x,e.clientY-p.y);if(performance.now()-p.time>=500&&d<12){const c=m.convertPointOnPageToCoordinate(new DOMPoint(e.clientX,e.clientY));if(c)bridge()?.onLongPress(JSON.stringify({latitude:c.latitude,longitude:c.longitude}))}},true);bridge()?.onCamera(JSON.stringify({event:'controls',scroll:m.isScrollEnabled,zoom:m.isZoomEnabled,rotation:m.isRotationEnabled,compass:String(m.showsCompass)}));publishCamera();bridge()?.onReady()}
   addEventListener('resize',viewport);visualViewport?.addEventListener('resize',viewport);
-  window.__consumerNavAdapter={setPin,setBrowsePlaces,setFavouritePlaces,setUserLocation,setNavigationPose,setNavigationManeuver,clearNavigation,setRoutes,clearRoutes,setRouteProgress,setMapType,setPitch,setBuildings3DEnabled,setRenderingActive,setCamera,setBottomPadding,fitItems,reportReady};
+  window.__consumerNavAdapter={setPin,setBrowsePlaces,setFavouritePlaces,setUserLocation,setNavigationPose,setNavigationManeuver,clearNavigation,setRoutes,clearRoutes,setRouteProgress,setMapType,setPitch,setBuildings3DEnabled,setRenderingActive,setCamera,setBottomPadding,fitItems,reportReady,refreshFlyoverConfig};
   install();
 })()
 """.trimIndent()

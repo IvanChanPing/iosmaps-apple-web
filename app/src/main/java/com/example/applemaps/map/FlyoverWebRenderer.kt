@@ -8,6 +8,7 @@ package com.example.applemaps.map
  * Uploads are staged under both time and byte budgets; only a completely uploaded tile can replace a parent.
  * CPU chunks are bounded and discarded on cancellation; native prepared files retain decoded data for revisits.
  * GL state is restored, and custom depth is cleared before the map's later icon/label passes.
+ * Visual: satellite/hybrid 3D retains the old tile under a new tile during its fade; labels remain above.
  * Verification: JS/Kotlin parsing and real-tile checks precede GitHub build and actual UI/performance acceptance.
  */
 internal val FLYOVER_WEB_SCRIPT = """
@@ -41,12 +42,23 @@ internal val FLYOVER_WEB_SCRIPT = """
     close() { this.buffer=null;return this.reader.cancel().catch(()=>{}); }
   }
 
-  // Purpose: isolate our pass from the map's shaders, bindings and icon/label depth/blend state.
-  // Invocation: one snapshot per custom render callback; restore runs even on an upload/draw failure.
+  // Purpose: isolate both direct and offscreen Flyover passes from MapKit's GL state.
+  // Invocation: one snapshot per custom render callback; restore runs even on upload/draw failure.
+  // Contract: framebuffer, viewport, color mask, scissor, clear color, polygon offset and both texture units belong
+  // to the host on entry. Clear only our depth on the saved host framebuffer before later icons/labels.
+  // Verification: headless live WebGLLayer FBO/viewport probe passed; Android WebView remains unverified.
   function saveState(gl) {
     const active=gl.getParameter(gl.ACTIVE_TEXTURE);gl.activeTexture(gl.TEXTURE0);
-    return {active,texture:gl.getParameter(gl.TEXTURE_BINDING_2D),vao:gl.getParameter(gl.VERTEX_ARRAY_BINDING),
+    const texture0=gl.getParameter(gl.TEXTURE_BINDING_2D);gl.activeTexture(gl.TEXTURE1);
+    const texture1=gl.getParameter(gl.TEXTURE_BINDING_2D);gl.activeTexture(active);
+    return {active,texture0,texture1,vao:gl.getParameter(gl.VERTEX_ARRAY_BINDING),
       buffer:gl.getParameter(gl.ARRAY_BUFFER_BINDING),program:gl.getParameter(gl.CURRENT_PROGRAM),
+      drawFramebuffer:gl.getParameter(gl.DRAW_FRAMEBUFFER_BINDING),readFramebuffer:gl.getParameter(gl.READ_FRAMEBUFFER_BINDING),
+      renderbuffer:gl.getParameter(gl.RENDERBUFFER_BINDING),
+      viewport:[...gl.getParameter(gl.VIEWPORT)],colorMask:[...gl.getParameter(gl.COLOR_WRITEMASK)],
+      clearColor:[...gl.getParameter(gl.COLOR_CLEAR_VALUE)],scissor:gl.isEnabled(gl.SCISSOR_TEST),
+      polygonOffset:gl.isEnabled(gl.POLYGON_OFFSET_FILL),offsetFactor:gl.getParameter(gl.POLYGON_OFFSET_FACTOR),
+      offsetUnits:gl.getParameter(gl.POLYGON_OFFSET_UNITS),
       depth:gl.isEnabled(gl.DEPTH_TEST),blend:gl.isEnabled(gl.BLEND),cull:gl.isEnabled(gl.CULL_FACE),
       depthMask:gl.getParameter(gl.DEPTH_WRITEMASK),depthFunc:gl.getParameter(gl.DEPTH_FUNC),
       clearDepth:gl.getParameter(gl.DEPTH_CLEAR_VALUE),srcRGB:gl.getParameter(gl.BLEND_SRC_RGB),
@@ -57,16 +69,57 @@ internal val FLYOVER_WEB_SCRIPT = """
       skipPixels:gl.getParameter(gl.UNPACK_SKIP_PIXELS),unpackBuffer:gl.getParameter(gl.PIXEL_UNPACK_BUFFER_BINDING)};
   }
   function restoreState(gl,s,clearDepth) {
+    gl.bindFramebuffer(gl.DRAW_FRAMEBUFFER,s.drawFramebuffer);gl.bindFramebuffer(gl.READ_FRAMEBUFFER,s.readFramebuffer);
+    gl.viewport(...s.viewport);gl.colorMask(...s.colorMask);
     if(clearDepth){gl.depthMask(true);gl.clearDepth(1);gl.clear(gl.DEPTH_BUFFER_BIT);}
     gl.clearDepth(s.clearDepth);gl.depthMask(s.depthMask);gl.depthFunc(s.depthFunc);
-    for(const [cap,on] of [[gl.DEPTH_TEST,s.depth],[gl.BLEND,s.blend],[gl.CULL_FACE,s.cull]])on?gl.enable(cap):gl.disable(cap);
+    for(const [cap,on] of [[gl.DEPTH_TEST,s.depth],[gl.BLEND,s.blend],[gl.CULL_FACE,s.cull],
+      [gl.SCISSOR_TEST,s.scissor],[gl.POLYGON_OFFSET_FILL,s.polygonOffset]])on?gl.enable(cap):gl.disable(cap);
+    gl.polygonOffset(s.offsetFactor,s.offsetUnits);gl.clearColor(...s.clearColor);
     gl.blendFuncSeparate(s.srcRGB,s.dstRGB,s.srcA,s.dstA);
     gl.pixelStorei(gl.UNPACK_ALIGNMENT,s.alignment);gl.pixelStorei(gl.UNPACK_FLIP_Y_WEBGL,s.flip);
     gl.pixelStorei(gl.UNPACK_PREMULTIPLY_ALPHA_WEBGL,s.premultiply);
     gl.pixelStorei(gl.UNPACK_ROW_LENGTH,s.rowLength);gl.pixelStorei(gl.UNPACK_SKIP_ROWS,s.skipRows);gl.pixelStorei(gl.UNPACK_SKIP_PIXELS,s.skipPixels);
     gl.bindBuffer(gl.PIXEL_UNPACK_BUFFER,s.unpackBuffer);
-    gl.activeTexture(gl.TEXTURE0);gl.bindTexture(gl.TEXTURE_2D,s.texture);gl.activeTexture(s.active);
+    gl.bindRenderbuffer(gl.RENDERBUFFER,s.renderbuffer);
+    gl.activeTexture(gl.TEXTURE0);gl.bindTexture(gl.TEXTURE_2D,s.texture0);
+    gl.activeTexture(gl.TEXTURE1);gl.bindTexture(gl.TEXTURE_2D,s.texture1);gl.activeTexture(s.active);
     gl.bindVertexArray(s.vao);gl.bindBuffer(gl.ARRAY_BUFFER,s.buffer);gl.useProgram(s.program);
+  }
+
+  // Purpose: sort the donor's triangle indices away from MapKit's render callback.
+  // Invocation: load sends aligned chunks once; render sends the latest camera only when a sort is needed.
+  // Contract: keep group ranges intact and return far-to-near indices for premultiplied over blending.
+  // Verification: a live maps.apple.com Blob Worker sorted 5,782 real R3D triangles; phone timing unverified.
+  function flyoverSortWorker() {
+    const tiles=new Map();
+    self.onmessage=event=>{
+      const d=event.data;
+      try {
+        if(d.kind==='drop'){tiles.delete(d.id);return;}
+        if(d.kind==='begin'){tiles.set(d.id,{points:new Float32Array(d.vertices),groups:d.groups});return;}
+        const tile=tiles.get(d.id);if(!tile)return;
+        if(d.kind==='chunk'){
+          const bytes=new DataView(d.bytes);const first=d.offset/48;
+          for(let at=0;at<bytes.byteLength;at+=48)for(let axis=0;axis<3;axis++){
+            tile.points[3*(first+at/48)+axis]=(bytes.getFloat32(at+axis*4,true)+
+              bytes.getFloat32(at+16+axis*4,true)+bytes.getFloat32(at+32+axis*4,true))/3;
+          }
+          return;
+        }
+        if(d.kind!=='sort')return;
+        const p=tile.points,m=d.vp,indices=new Uint32Array(p.length),groups=tile.groups;
+        const depth=i=>{const x=d.offX+p[3*i]*d.scale,y=d.offY+p[3*i+1]*d.scale,
+          z=d.offZ+p[3*i+2]*d.scale;return m[3]*x+m[7]*y+m[11]*z+m[15];};
+        for(let g=0;g<groups.length;g+=6){
+          const first=groups[g+2],count=groups[g+3],start=first/3,order=Array.from({length:count/3},(_,i)=>start+i);
+          order.sort((a,b)=>depth(b)-depth(a));
+          for(let i=0;i<order.length;i++){const out=first+i*3,v=order[i]*3;
+            indices[out]=v;indices[out+1]=v+1;indices[out+2]=v+2;}
+        }
+        self.postMessage({kind:'sorted',id:d.id,revision:d.revision,indices:indices.buffer},[indices.buffer]);
+      }catch(error){self.postMessage({kind:'error',id:d.id,revision:d.revision,message:String(error)});}
+    };
   }
 
   class IosFlyoverRenderer {
@@ -75,6 +128,10 @@ internal val FLYOVER_WEB_SCRIPT = """
       this.wanted=new Map();this.visible=[];this.jobs=[];this.retired=[];this.gpuBytes=0;this.readyBytes=0;
       this.active=false;this.generation=0;this.lastFrame=null;this.lastPlan=0;this.lastSummary=0;
       this.velocity=[0,0];this.move=null;this.program=null;this.splatProgram=null;this.retryTimer=0;
+      this.sorter=null;this.sortUnavailable=false;this.sortRevision=0;
+      this.advancedMesh=null;this.advancedSplat=null;this.resolveProgram=null;this.targets=null;this.advancedFailed=false;
+      this.advancedSeen=false;this.shownAt=new Map();this.underOf=new Map();this.prevDraw=[];
+      this.datum=NaN;this.datumX=0;this.datumY=0;
       this.stats={uploads:0,uploadedBytes:0,submittedSplats:0,meshMs:0,splatMs:0,uploadMs:0,cacheHits:0,preparedHits:0};
       this.queries=[];this.timer=null;this.lastQuery=0;
     }
@@ -100,20 +157,58 @@ internal val FLYOVER_WEB_SCRIPT = """
       if(this.readyBytes+bytes>LIMITS.ready)return Promise.reject(Error('Flyover preparation budget reached'));
       return new Promise((resolve,reject)=>{this.readyBytes+=bytes;this.jobs.push({entry,bytes,run,resolve,reject});this.requestFrame();});
     }
+    // Purpose: create one disposable Worker for CPU sorting without spending MapKit's frame budget.
+    // Invocation: first splat upload or grouped render; Contract: capability failure keeps direct rendering.
+    // Verification: live browser Worker and real tile sort passed; Android WebView Worker unverified.
+    ensureSorter() {
+      if(this.sorter)return true;if(this.sortUnavailable)return false;
+      let url;
+      try {
+        url=URL.createObjectURL(new Blob(['('+flyoverSortWorker.toString()+')()'],{type:'text/javascript'}));
+        this.sorter=new Worker(url);
+        this.sorter.onmessage=e=>{if(e.data.kind==='sorted')this.acceptSort(e.data);else if(e.data.kind==='error')this.env.report('Flyover sort '+e.data.message);};
+        this.sorter.onerror=e=>{this.sortUnavailable=true;this.sorter?.terminate();this.sorter=null;
+          this.env.report('Flyover Worker '+e.message);this.requestFrame();};
+        return true;
+      }catch(error){this.sortUnavailable=true;this.env.report('Flyover Worker unavailable: '+error);return false;}
+      finally{if(url)URL.revokeObjectURL(url);}
+    }
+    // Purpose: publish Worker order onto the owning VAO only after bounded GL-thread uploads finish.
+    // Invocation: a sorted Worker response for a resident, still-wanted tile.
+    // Contract: one sort per tile at a time; stale revisions never overwrite the live index buffer.
+    // Verification: real-tile headless grouped draw passed; phone frame pacing unverified.
+    async acceptSort(result) {
+      const tile=this.tiles.get(result.id),splat=tile?.splat;
+      if(!splat||tile.freed||result.revision!==splat.revision)return;
+      try {
+        const indices=new Uint8Array(result.indices),step=Math.floor(LIMITS.chunk/4)*4;
+        for(let offset=0;offset<indices.byteLength;offset+=step){const piece=indices.subarray(offset,Math.min(offset+step,indices.byteLength));
+          await this.enqueue(tile.entry,piece.byteLength,gl=>{gl.bindVertexArray(splat.vao);gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER,splat.ibo);
+            gl.bufferSubData(gl.ELEMENT_ARRAY_BUFFER,offset,piece);});}
+        if(!tile.freed){splat.sortedOnce=true;splat.sortedCam=splat.requestCam;}
+      }catch(error){if(error.name!=='AbortError')this.env.error('Flyover index upload: '+error);}
+      finally{splat.pending=false;this.requestFrame();}
+    }
     collect(gl) { while(this.retired.length)this.free(gl,this.retired.pop()); }
     free(gl,tile) {
       if(tile.freed)return;tile.freed=true;
       for(const p of tile.parts){gl.deleteVertexArray(p.vao);gl.deleteBuffer(p.vbo);gl.deleteTexture(p.texture);}
-      if(tile.splat){gl.deleteVertexArray(tile.splat.vao);gl.deleteBuffer(tile.splat.vbo);}
+      if(tile.splat){gl.deleteVertexArray(tile.splat.vao);gl.deleteBuffer(tile.splat.vbo);gl.deleteBuffer(tile.splat.ibo);}
+      this.sorter?.postMessage({kind:'drop',id:tile.id});
       this.gpuBytes-=tile.bytes;
     }
     release(gl) {
       this.setActive(false);this.generation++;
       for(const p of this.pending.values())p.controller.abort();this.pending.clear();this.cancelJobs();
       for(const t of this.tiles.values())this.free(gl,t);this.tiles.clear();this.collect(gl);
+      this.sorter?.terminate();this.sorter=null;this.sortUnavailable=false;
       if(this.program)gl.deleteProgram(this.program);if(this.splatProgram)gl.deleteProgram(this.splatProgram);
+      if(this.advancedMesh)gl.deleteProgram(this.advancedMesh);if(this.advancedSplat)gl.deleteProgram(this.advancedSplat);
+      if(this.resolveProgram)gl.deleteProgram(this.resolveProgram);this.freeTargets(gl);
       for(const q of this.queries)gl.deleteQuery(q.query);this.queries=[];
-      this.program=null;this.splatProgram=null;this.timer=null;this.gpuBytes=0;
+      this.program=null;this.splatProgram=null;this.advancedMesh=null;this.advancedSplat=null;this.resolveProgram=null;
+      this.timer=null;this.gpuBytes=0;this.advancedFailed=false;this.advancedSeen=false;
+      this.shownAt.clear();this.underOf.clear();this.prevDraw=[];this.datum=NaN;
     }
     compile(gl,vs,fs) {
       const shaders=[];let program=null;
@@ -146,6 +241,96 @@ internal val FLYOVER_WEB_SCRIPT = """
         scale:gl.getUniformLocation(p,'uScale'),texture:gl.getUniformLocation(p,'uTex')});
       this.meshLoc=locations(this.program);this.splatLoc=locations(this.splatProgram);
       this.timer=this.env.debug?gl.getExtension('EXT_disjoint_timer_query_webgl2'):null;
+    }
+    // Purpose: compile the grouped, clipped and linear-resolve path separately from the direct fallback.
+    // Invocation: the remote WEB_FLYOVER_V2 switch first enables the advanced path in a WebGLLayer callback.
+    // Contract: one group per draw has no uniform-array cap; every output is premultiplied before GL over blending.
+    // Verification: Google overlay shader equations were read; headless GL and phone pixels remain to test.
+    initializeAdvanced(gl) {
+      if(this.advancedFailed)return false;
+      if(this.advancedMesh&&this.advancedSplat&&this.resolveProgram)return true;
+      const prefix='#version 300 es\n';
+      try {
+        this.advancedMesh=this.compile(gl,prefix+`layout(location=0) in vec3 aPos;layout(location=1) in vec2 aUv;
+          uniform mat4 uVP;uniform vec2 uOff;uniform float uScale;uniform float uGround;
+          out vec2 vUv;out vec2 vWorld;
+          void main(){vWorld=uOff+aPos.xy*uScale;gl_Position=uVP*vec4(vWorld,(aPos.z+uGround)*uScale,1.0);vUv=aUv;}`,
+          prefix+`precision highp float;in vec2 vUv;in vec2 vWorld;uniform sampler2D uTex;
+          uniform vec4 uClip;uniform float uAlpha;out vec4 color;
+          void main(){if(uClip.z>uClip.x&&(vWorld.x<uClip.x||vWorld.x>uClip.z||vWorld.y<uClip.y||vWorld.y>uClip.w))discard;
+            color=vec4(texture(uTex,vec2(vUv.x,1.0-vUv.y)).rgb*uAlpha,uAlpha);}`);
+        this.advancedSplat=this.compile(gl,prefix+`layout(location=0) in vec3 aPos;layout(location=1) in vec4 aCol;
+          uniform mat4 uVP;uniform vec2 uOff;uniform float uScale;uniform float uGround;
+          flat out vec4 vCol;out vec3 vBary;out vec2 vWorld;
+          void main(){vWorld=uOff+aPos.xy*uScale;gl_Position=uVP*vec4(vWorld,(aPos.z+uGround)*uScale,1.0);
+            int k=gl_VertexID%3;vBary=vec3(k==0?1.0:0.0,k==1?1.0:0.0,k==2?1.0:0.0);vCol=aCol;}`,
+          prefix+`precision highp float;flat in vec4 vCol;in vec3 vBary;in vec2 vWorld;
+          uniform vec4 uClip;uniform float uAlpha;uniform float uC;uniform float uPre;out vec4 color;
+          void main(){if(uClip.z>uClip.x&&(vWorld.x<uClip.x||vWorld.x>uClip.z||vWorld.y<uClip.y||vWorld.y>uClip.w))discard;
+            float b=vBary.x*vBary.y*vBary.z;if(b<=0.0||vCol.a<=0.0)discard;
+            float a=min(0.99,uPre*vCol.a*pow(b,uC))*uAlpha;color=vec4(vCol.rgb*a,a);}`);
+        this.resolveProgram=this.compile(gl,prefix+`out vec2 vUv;
+          void main(){vec2 q=vec2(float((gl_VertexID<<1)&2),float(gl_VertexID&2));vUv=q;
+            gl_Position=vec4(q*2.0-1.0,0.0,1.0);}`,
+          prefix+`precision highp float;in vec2 vUv;uniform sampler2D uMesh;uniform sampler2D uSplat;out vec4 color;
+          vec3 toLin(vec3 c){return mix(c/12.92,pow((c+0.055)/1.055,vec3(2.4)),step(vec3(0.04045),c));}
+          vec3 toSrgb(vec3 l){return mix(l*12.92,1.055*pow(l,vec3(1.0/2.4))-0.055,step(vec3(0.0031308),l));}
+          void main(){vec4 m=texture(uMesh,vUv),s=texture(uSplat,vUv);float op=s.a;
+            vec3 splat=op>0.0?toLin(clamp(s.rgb/op,0.0,1.0))*op:vec3(0.0);
+            vec3 mesh=m.a>0.0?toLin(clamp(m.rgb/m.a,0.0,1.0))*m.a:vec3(0.0);
+            float a=op+(1.0-op)*m.a;if(a<=0.0){color=vec4(0.0);return;}
+            vec3 linear=splat+(1.0-op)*mesh;color=vec4(toSrgb(linear/a)*a,a);}`);
+        const loc=p=>({vp:gl.getUniformLocation(p,'uVP'),off:gl.getUniformLocation(p,'uOff'),
+          scale:gl.getUniformLocation(p,'uScale'),ground:gl.getUniformLocation(p,'uGround'),
+          clip:gl.getUniformLocation(p,'uClip'),alpha:gl.getUniformLocation(p,'uAlpha')});
+        this.advancedMeshLoc={...loc(this.advancedMesh),texture:gl.getUniformLocation(this.advancedMesh,'uTex')};
+        this.advancedSplatLoc={...loc(this.advancedSplat),c:gl.getUniformLocation(this.advancedSplat,'uC'),
+          pre:gl.getUniformLocation(this.advancedSplat,'uPre')};
+        this.resolveLoc={mesh:gl.getUniformLocation(this.resolveProgram,'uMesh'),
+          splat:gl.getUniformLocation(this.resolveProgram,'uSplat')};
+        return true;
+      }catch(error){
+        for(const p of [this.advancedMesh,this.advancedSplat,this.resolveProgram])if(p)gl.deleteProgram(p);
+        this.advancedMesh=null;this.advancedSplat=null;this.resolveProgram=null;this.advancedFailed=true;
+        this.env.error('Flyover grouped shader unavailable: '+error);return false;
+      }
+    }
+    // Purpose: retain opaque mesh, transparent splats and one shared depth buffer at the host viewport size.
+    // Invocation: advanced render on first use and after a size change. Contract: fail closed on incomplete targets;
+    // all textures/renderbuffers/FBOs are released on resize or layer removal. Phone memory remains to measure.
+    freeTargets(gl) {
+      const t=this.targets;if(!t)return;
+      gl.deleteFramebuffer(t.meshFbo);gl.deleteFramebuffer(t.splatFbo);
+      gl.deleteTexture(t.meshTex);gl.deleteTexture(t.splatTex);gl.deleteRenderbuffer(t.depth);
+      this.targets=null;
+    }
+    ensureTargets(gl,frame) {
+      const w=frame.width,h=frame.height;
+      if(this.targets&&this.targets.w===w&&this.targets.h===h)return true;
+      const host=gl.getParameter(gl.FRAMEBUFFER_BINDING),renderbuffer=gl.getParameter(gl.RENDERBUFFER_BINDING),
+        texture=gl.getParameter(gl.TEXTURE_BINDING_2D);
+      this.freeTargets(gl);
+      try {
+        if(w<=0||h<=0||w>gl.getParameter(gl.MAX_TEXTURE_SIZE)||h>gl.getParameter(gl.MAX_TEXTURE_SIZE))throw Error('viewport exceeds texture size');
+        const t={w,h,bytes:w*h*12,meshFbo:gl.createFramebuffer(),splatFbo:gl.createFramebuffer(),
+          meshTex:gl.createTexture(),splatTex:gl.createTexture(),depth:gl.createRenderbuffer()};
+        this.targets=t;
+        for(const tex of [t.meshTex,t.splatTex]){gl.bindTexture(gl.TEXTURE_2D,tex);
+          gl.texStorage2D(gl.TEXTURE_2D,1,gl.RGBA8,w,h);
+          gl.texParameteri(gl.TEXTURE_2D,gl.TEXTURE_MIN_FILTER,gl.NEAREST);
+          gl.texParameteri(gl.TEXTURE_2D,gl.TEXTURE_MAG_FILTER,gl.NEAREST);
+          gl.texParameteri(gl.TEXTURE_2D,gl.TEXTURE_WRAP_S,gl.CLAMP_TO_EDGE);
+          gl.texParameteri(gl.TEXTURE_2D,gl.TEXTURE_WRAP_T,gl.CLAMP_TO_EDGE);}
+        gl.bindRenderbuffer(gl.RENDERBUFFER,t.depth);gl.renderbufferStorage(gl.RENDERBUFFER,gl.DEPTH_COMPONENT24,w,h);
+        for(const [fbo,tex] of [[t.meshFbo,t.meshTex],[t.splatFbo,t.splatTex]]){
+          gl.bindFramebuffer(gl.FRAMEBUFFER,fbo);gl.framebufferTexture2D(gl.FRAMEBUFFER,gl.COLOR_ATTACHMENT0,gl.TEXTURE_2D,tex,0);
+          gl.framebufferRenderbuffer(gl.FRAMEBUFFER,gl.DEPTH_ATTACHMENT,gl.RENDERBUFFER,t.depth);
+          if(gl.checkFramebufferStatus(gl.FRAMEBUFFER)!==gl.FRAMEBUFFER_COMPLETE)throw Error('incomplete Flyover framebuffer');
+        }
+        return true;
+      }catch(error){this.freeTargets(gl);this.advancedFailed=true;this.env.error('Flyover offscreen unavailable: '+error);return false;}
+      finally{gl.bindFramebuffer(gl.FRAMEBUFFER,host);gl.bindRenderbuffer(gl.RENDERBUFFER,renderbuffer);
+        gl.bindTexture(gl.TEXTURE_2D,texture);}
     }
     // Same z13..20 screen-size quadtree and 450m roof bounds as the donor, using the actual map matrix.
     select(frame,scale,maxTiles,ahead) {
@@ -237,6 +422,8 @@ internal val FLYOVER_WEB_SCRIPT = """
     reserve(gl,bytes) {
       if(bytes>LIMITS.gpu)throw Error('Flyover tile exceeds available GPU cache');
       const protectedKeys=new Set(this.drawList().map(t=>t.id));
+      for(const t of this.prevDraw)protectedKeys.add(t.id);
+      for(const under of this.underOf.values())for(const t of under)protectedKeys.add(t.id);
       const victims=[...this.tiles.values()].filter(t=>t.ready&&!protectedKeys.has(t.id)).sort((a,b)=>a.used-b.used);
       for(const t of victims){if(this.gpuBytes+bytes<=LIMITS.gpu)break;this.tiles.delete(t.id);this.free(gl,t);}
       if(this.gpuBytes+bytes>LIMITS.gpu)throw Error('Flyover GPU cache is retaining visible parent coverage');
@@ -244,7 +431,8 @@ internal val FLYOVER_WEB_SCRIPT = """
     }
     allocate(gl,entry,meta) {
       this.reserve(gl,meta.bytes);
-      const tile={id:entry.id,key:entry.key,lat:meta.lat,lon:meta.lon,parts:[],splat:null,bytes:meta.bytes,ready:false,used:performance.now(),freed:false};
+      const tile={id:entry.id,key:entry.key,entry,lat:meta.lat,lon:meta.lon,ground:meta.ground,groups:meta.groups,
+        parts:[],splat:null,bytes:meta.bytes,ready:false,used:performance.now(),freed:false};
       entry.tile=tile;this.tiles.set(tile.id,tile);
       return tile;
     }
@@ -253,6 +441,17 @@ internal val FLYOVER_WEB_SCRIPT = """
         gl.bufferData(gl.ARRAY_BUFFER,count*stride,gl.STATIC_DRAW);gl.enableVertexAttribArray(0);gl.vertexAttribPointer(0,3,gl.FLOAT,false,stride,0);
         gl.enableVertexAttribArray(1);gl.vertexAttribPointer(1,color?4:2,color?gl.UNSIGNED_BYTE:gl.FLOAT,color,stride,12);
         return {vao,vbo,count};
+    }
+    // Purpose: allocate one index buffer per splat tile without changing the existing 16-byte vertex layout.
+    // Invocation: load allocates GPU resources on a bounded MapKit render callback.
+    // Contract: index storage belongs to the splat VAO; direct fallback still uses drawArrays.
+    // Verification: headless real tile grouped draw used the VAO/IBO; phone GL remains unverified.
+    makeSplat(gl,count) {
+      const splat=this.makeBuffer(gl,count,16,true);
+      splat.ibo=gl.createBuffer();gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER,splat.ibo);
+      gl.bufferData(gl.ELEMENT_ARRAY_BUFFER,count*4,gl.DYNAMIC_DRAW);
+      splat.pending=false;splat.sortedOnce=false;splat.revision=0;splat.sortedCam=null;
+      return splat;
     }
     allocatePart(gl,tile,part) {
         if(part.width>gl.getParameter(gl.MAX_TEXTURE_SIZE)||part.height>gl.getParameter(gl.MAX_TEXTURE_SIZE))throw Error('Flyover atlas exceeds GPU texture size');
@@ -272,16 +471,32 @@ internal val FLYOVER_WEB_SCRIPT = """
       if(response.headers.get('X-Flyover-Prepared')==='hit')this.stats.preparedHits++;
       const reader=new TileReader(response,()=>this.valid(entry));
       try {
-        const header=new DataView((await reader.read(40)).buffer);
-        if(header.getUint32(0,true)!==0x31574c46||header.getUint32(4,true)!==1)throw Error('Unsupported Flyover tile format');
-        const count=header.getUint32(24,true),splats=header.getUint32(28,true),bytes=header.getUint32(32,true)+header.getUint32(36,true)*4294967296;
-        const meta={lat:header.getFloat64(8,true),lon:header.getFloat64(16,true),splats,bytes,parts:[]};
-        if(!Number.isFinite(meta.lat)||!Number.isFinite(meta.lon)||!Number.isSafeInteger(bytes)||bytes>LIMITS.gpu||splats%3)throw Error('Invalid Flyover tile metadata');
+        const header=new DataView((await reader.read(56)).buffer);
+        if(header.getUint32(0,true)!==0x32574c46||header.getUint32(4,true)!==2)throw Error('Unsupported Flyover tile format');
+        const count=header.getUint32(32,true),splats=header.getUint32(36,true),groupCount=header.getUint32(40,true),
+          flags=header.getUint32(44,true),bytes=header.getUint32(48,true)+header.getUint32(52,true)*4294967296;
+        const meta={lat:header.getFloat64(8,true),lon:header.getFloat64(16,true),ground:header.getFloat64(24,true),
+          splats,bytes,parts:[],groups:null};
+        if(!Number.isFinite(meta.lat)||!Number.isFinite(meta.lon)||!Number.isFinite(meta.ground)||
+          !Number.isSafeInteger(bytes)||bytes>LIMITS.gpu||splats*20>bytes||splats%3||flags!==0||
+          groupCount>splats/3||groupCount>2048||count>2048)
+          throw Error('Invalid Flyover tile metadata');
+        meta.groups=new Float32Array(groupCount*6);
         // Height identities use eight bits at z17, expanded by at most8 at supported z20: at most2048 parts.
-        if(count>2048)throw Error('Invalid Flyover part count');
         const info=new DataView((await reader.read(count*12)).buffer);
         for(let i=0;i<count;i++){const p={count:info.getUint32(i*12,true),width:info.getUint32(i*12+4,true),height:info.getUint32(i*12+8,true)};
           if(!p.width||!p.height||p.count%3||p.count*20>bytes||p.width*p.height*4>bytes)throw Error('Invalid Flyover part metadata');meta.parts.push(p);}
+        const groupInfo=new DataView((await reader.read(groupCount*24)).buffer);let next=0;
+        for(let i=0;i<groupCount;i++){
+          for(let j=0;j<6;j++)meta.groups[i*6+j]=groupInfo.getFloat32(i*24+j*4,true);
+          const g=meta.groups,at=i*6,first=g[at+2],length=g[at+3];
+          if(!Number.isFinite(g[at])||g[at]<=0||!Number.isFinite(g[at+1])||g[at+1]<=0||
+            !Number.isInteger(first)||first!==next||!Number.isInteger(length)||length<=0||length%3||
+            length>splats-next||!Number.isFinite(g[at+4])||!Number.isFinite(g[at+5])||g[at+4]>g[at+5])
+            throw Error('Invalid Flyover splat group');
+          next+=length;
+        }
+        if(next!==splats)throw Error('Incomplete Flyover splat groups');
         const tile=await this.enqueue(entry,0,gl=>this.allocate(gl,entry,meta));
         const uploadBuffer=async(part,stride)=>{
           const total=part.count*stride,step=Math.floor(LIMITS.chunk/stride)*stride;
@@ -303,7 +518,17 @@ internal val FLYOVER_WEB_SCRIPT = """
           }
           await this.enqueue(entry,0,gl=>{gl.bindTexture(gl.TEXTURE_2D,p.texture);gl.generateMipmap(gl.TEXTURE_2D);});
         }
-        if(meta.splats){tile.splat=await this.enqueue(entry,0,gl=>this.makeBuffer(gl,meta.splats,16,true));await uploadBuffer(tile.splat,16);}
+        if(meta.splats){
+          tile.splat=await this.enqueue(entry,0,gl=>this.makeSplat(gl,meta.splats));
+          const worker=this.ensureSorter();
+          if(worker)this.sorter.postMessage({kind:'begin',id:tile.id,vertices:meta.splats,groups:Array.from(meta.groups)});
+          const total=meta.splats*16,step=Math.floor(LIMITS.chunk/48)*48;
+          for(let offset=0;offset<total;offset+=step){const data=await reader.read(Math.min(step,total-offset));
+            await this.enqueue(entry,data.byteLength,gl=>{gl.bindBuffer(gl.ARRAY_BUFFER,tile.splat.vbo);
+              gl.bufferSubData(gl.ARRAY_BUFFER,offset,data);});
+            if(worker)this.sorter.postMessage({kind:'chunk',id:tile.id,offset,bytes:data.buffer},[data.buffer]);
+          }
+        }
         if(!this.valid(entry))throw aborted();
         tile.ready=true;tile.used=performance.now();this.failures.delete(entry.id);this.env.recovered();this.requestFrame();
       }finally{await reader.close();}
@@ -321,9 +546,125 @@ internal val FLYOVER_WEB_SCRIPT = """
       if(this.jobs.length)this.requestFrame();
     }
     uniformTile(gl,loc,frame,tile) {
+      const t=this.tileTransform(frame,tile);
+      gl.uniform2f(loc.off,t.offX,t.offY);gl.uniform1f(loc.scale,t.scale);
+      if(loc.ground)gl.uniform1f(loc.ground,t.ground);
+      return t;
+    }
+    tileTransform(frame,tile) {
       const yUp=1-(1-Math.log(Math.tan(Math.PI/4+tile.lat*Math.PI/360))/Math.PI)/2;
-      gl.uniform2f(loc.off,wrap((tile.lon+180)/360-frame.cx),yUp-frame.cyUp);
-      gl.uniform1f(loc.scale,1/(40075016.686*Math.cos(tile.lat*Math.PI/180)));
+      const scale=1/(40075016.686*Math.cos(tile.lat*Math.PI/180));
+      return {offX:wrap((tile.lon+180)/360-frame.cx),offY:yUp-frame.cyUp,
+        scale,ground:tile.ground-frame.datum,offZ:(tile.ground-frame.datum)*scale};
+    }
+    // Purpose: keep every tile at one ellipsoid-height origin so adjacent roofs do not step.
+    // Invocation: grouped render after selecting visible or stand-in tiles.
+    // Contract: reselect only after the remote datum-distance threshold; empty view keeps prior datum.
+    // Verification: source and one-tile headless draw; multi-tile phone continuity unverified.
+    latchDatum(frame,tiles) {
+      const latitude=Math.atan(Math.sinh(Math.PI*(2*frame.cyUp-1)));
+      const moved=Math.hypot(wrap(frame.cx-this.datumX),frame.cyUp-this.datumY)*40075016.686*Math.cos(latitude);
+      const relatch=Math.max(0,this.env.tune?.('DATUM_RELATCH_M',5000)??5000);
+      if(Number.isFinite(this.datum)&&moved<relatch){frame.datum=this.datum;return;}
+      const y=1-frame.cyUp;
+      const under=tiles.filter(t=>{const n=2**t.key.z;
+        return Math.abs(wrap(frame.cx-(t.key.x+.5)/n))<.5/n&&y>=t.key.y/n&&y<(t.key.y+1)/n;})
+        .sort((a,b)=>b.key.z-a.key.z)[0];
+      if(under||!Number.isFinite(this.datum)&&tiles.length){this.datum=(under||tiles[0]).ground;
+        this.datumX=frame.cx;this.datumY=frame.cyUp;}
+      frame.datum=Number.isFinite(this.datum)?this.datum:0;
+    }
+    related(a,b) {
+      const c=a.key.z<=b.key.z?a.key:b.key,f=a.key.z<=b.key.z?b.key:a.key,shift=f.z-c.z;
+      return f.x>>shift===c.x&&f.y>>shift===c.y;
+    }
+    // Purpose: keep the previously visible geometry beneath each replacement until its fade completes.
+    // Invocation: one advanced frame after drawList; old entries clip to the new tile's square.
+    // Contract: settled, clipped old, then fading new; underlay tiles stay eviction-protected.
+    // Verification: source ordering ported from the approved test/Google draw path; phone visuals unverified.
+    drawEntries(tiles,now) {
+      const fadeMs=Math.min(2000,Math.max(0,this.env.tune?.('WEB_FADE_MS',250)??250));
+      if(!this.advancedSeen){for(const t of tiles)this.shownAt.set(t.id,now-fadeMs);this.prevDraw=tiles;this.advancedSeen=true;}
+      const current=new Set(tiles.map(t=>t.id));
+      for(const t of tiles)if(!this.shownAt.has(t.id)){
+        this.shownAt.set(t.id,now);this.underOf.set(t.id,this.prevDraw.filter(old=>old.id!==t.id&&this.related(old,t)&&!old.freed));}
+      for(const id of this.shownAt.keys())if(!current.has(id)){this.shownAt.delete(id);this.underOf.delete(id);}
+      const fading=new Set(tiles.filter(t=>now-this.shownAt.get(t.id)<fadeMs).map(t=>t.id));
+      for(const id of this.underOf.keys())if(!fading.has(id))this.underOf.delete(id);
+      const entries=[];
+      for(const t of tiles)if(!fading.has(t.id))entries.push({tile:t,clip:null,alpha:1});
+      for(const t of tiles)if(fading.has(t.id))for(const old of this.underOf.get(t.id)||[])
+        entries.push({tile:old,clip:t.key,alpha:1});
+      const fadeStart=entries.length;
+      for(const t of tiles)if(fading.has(t.id))entries.push({tile:t,clip:null,alpha:Math.max(0,Math.min(1,(now-this.shownAt.get(t.id))/fadeMs))});
+      this.prevDraw=tiles;if(fading.size)this.requestFrame();
+      return {entries,fadeStart,fading:fading.size};
+    }
+    setClip(gl,loc,frame,key) {
+      if(!key){gl.uniform4f(loc,0,0,0,0);return;}
+      const n=2**key.z,x=wrap(key.x/n-frame.cx),y=1-(key.y+1)/n-frame.cyUp;
+      gl.uniform4f(loc,x,y,x+1/n,y+1/n);
+    }
+    camera(frame) {
+      const sine=Math.sin(frame.pitch),d=frame.distance;
+      return {x:-Math.sin(frame.rotation)*sine*d,y:-Math.cos(frame.rotation)*sine*d,z:Math.cos(frame.pitch)*d,
+        pitch:frame.pitch,rotation:frame.rotation,datum:frame.datum};
+    }
+    // Purpose: order splat height-layer items using VectorKit's camera-plane bucket rule.
+    // Invocation: grouped splat pass builds items from all current/fading tile layers.
+    // Contract: camera-side plane partitions, distance fallback, front-to-back output; GL reverses for over.
+    // Verification: Google sortBucket source and REA evidence read; multi-layer browser/device parity unverified.
+    sortBucket(cam,a,lo0,hi) {
+      let lo=lo0;
+      while(hi-lo>1){
+        let pivot=-1,weight=0;
+        for(let i=lo;i<hi;i++)if(a[i].weight>weight){weight=a[i].weight;pivot=i;}
+        if(pivot<0)return;
+        const planes=a[pivot].planes,side=(k,x,y,z)=>planes[4*k]*x+planes[4*k+1]*y+planes[4*k+2]*z+planes[4*k+3];
+        const counts=[];
+        for(let k=0;k<4;k++){const camNonPos=side(k,cam.x,cam.y,cam.z)<=0;
+          let n=0;for(let i=lo;i<hi;i++)if(camNonPos!==(side(k,a[i].cx,a[i].cy,a[i].cz)>0))n++;counts.push(n);}
+        const size=hi-lo,mx=n=>Math.max(n,size-n),m0=mx(counts[0]);
+        const s0=m0<size?counts[0]:size;let count=m0<size?counts[0]:0,plane=m0<size?0:-1;
+        const m1=mx(counts[1]),sel1=m1<s0;if(sel1){count=counts[1];plane=1;}
+        const any1=m0>=size?sel1:true,m2=mx(counts[2]),s2=any1?count:size,sel2=m2<s2;
+        if(sel2){count=counts[2];plane=2;}
+        const any2=m2>=s2?any1:true,m3=mx(counts[3]),s3=any2?count:size;
+        if(m3<s3){count=counts[3];plane=3;}
+        else if(!any2){const sorted=a.slice(lo,hi).sort((u,v)=>
+          (u.cx-cam.x)**2+(u.cy-cam.y)**2+(u.cz-cam.z)**2-
+          ((v.cx-cam.x)**2+(v.cy-cam.y)**2+(v.cz-cam.z)**2));
+          for(let i=0;i<sorted.length;i++)a[lo+i]=sorted[i];return;}
+        const mid=lo+count,camPos=side(plane,cam.x,cam.y,cam.z)>0;
+        let i=lo,j=mid;
+        while(i!==mid){if((side(plane,a[i].cx,a[i].cy,a[i].cz)>0)===camPos)i++;
+          else{const tmp=a[i];a[i]=a[j];a[j]=tmp;j++;}}
+        this.sortBucket(cam,a,lo,mid);lo=mid;
+      }
+    }
+    // Purpose: refresh triangle depth order only after a material camera change.
+    // Invocation: grouped render after Worker creation and shared-datum selection.
+    // Contract: retain prior order until the newest result uploads; thresholds are remote tune hooks.
+    // Verification: one real tile headless Worker sort passed; phone camera-motion performance unverified.
+    requestSorts(frame,entries) {
+      if(!this.sorter||this.sortUnavailable)return false;
+      const cam=this.camera(frame),rel=Math.min(1,Math.max(0,this.env.tune?.('WEB_SORT_REL',.02)??.02)),
+        angle=Math.max(0,this.env.tune?.('WEB_SORT_ANGLE_RAD',.02)??.02),
+        datumDelta=Math.max(0,this.env.tune?.('WEB_SORT_DATUM_M',1)??1);
+      let allReady=true;
+      for(const tile of new Set(entries.map(e=>e.tile))){const s=tile.splat;if(!s)continue;
+        if(!s.sortedOnce)allReady=false;
+        const t=this.tileTransform(frame,tile),old=s.sortedCam;
+        const distance=Math.hypot(cam.x-t.offX,cam.y-t.offY,cam.z-t.offZ);
+        const moved=old?Math.hypot(cam.x-old.x,cam.y-old.y,cam.z-old.z):Infinity;
+        if(s.pending||s.sortedOnce&&moved<=rel*distance&&Math.abs(cam.pitch-old.pitch)<angle&&
+          Math.abs(cam.rotation-old.rotation)<angle&&Math.abs(cam.datum-old.datum)<datumDelta)continue;
+        s.pending=true;s.revision=++this.sortRevision;s.requestCam=cam;
+        this.sorter.postMessage({kind:'sort',id:tile.id,revision:s.revision,vp:Array.from(frame.vp),
+          offX:t.offX,offY:t.offY,offZ:t.offZ,scale:t.scale});
+        this.stats.sortRequests=(this.stats.sortRequests||0)+1;
+      }
+      return allReady;
     }
     beginQuery(gl,kind,now) {
       if(!this.timer||this.queries.length>=8||now-this.lastQuery<1000)return null;
@@ -338,10 +679,12 @@ internal val FLYOVER_WEB_SCRIPT = """
         gl.deleteQuery(item.query);
       }else keep.push(item);}this.queries=keep;
     }
-    render(gl,frame,now) {
-      if(!this.active)return;
-      this.initialize(gl);this.plan(frame,now);this.pump();this.uploads(gl);
-      const tiles=this.drawList();gl.enable(gl.DEPTH_TEST);gl.depthFunc(gl.LEQUAL);gl.depthMask(true);
+    // Purpose: preserve the old direct MapKit pass when the remote switch is off or capability checks fail.
+    // Invocation: render chooses this while preparing sorted indices or after an offscreen failure.
+    // Contract: same mesh/splat submission and blend order as the published FLW1 renderer; FLW2 extras are ignored.
+    // Verification: existing live MapKit source path; new FLW2 fallback requires browser/device checks.
+    renderDirect(gl,frame,now,tiles) {
+      gl.enable(gl.DEPTH_TEST);gl.depthFunc(gl.LEQUAL);gl.depthMask(true);
       gl.clearDepth(1);gl.clear(gl.DEPTH_BUFFER_BIT);gl.disable(gl.CULL_FACE);gl.disable(gl.BLEND);
       gl.useProgram(this.program);gl.uniformMatrix4fv(this.meshLoc.vp,false,new Float32Array(frame.vp));
       gl.activeTexture(gl.TEXTURE0);gl.uniform1i(this.meshLoc.texture,0);
@@ -355,9 +698,102 @@ internal val FLYOVER_WEB_SCRIPT = """
       for(const t of tiles)if(t.splat){this.uniformTile(gl,this.splatLoc,frame,t);gl.bindVertexArray(t.splat.vao);gl.drawArrays(gl.TRIANGLES,0,t.splat.count);submitted+=t.splat.count/3;}
       this.endQuery(gl,splatQuery);if(meshQuery||splatQuery)this.lastQuery=now;
       this.stats.submittedSplats=submitted;
+    }
+    // Purpose: reproduce grouped splat shading and a separate encoded-color resolve without hiding MapKit labels.
+    // Invocation: render after remote/capability checks and first Worker index results.
+    // Contract: mesh depth is shared with splats. Within each phase, group items use camera-plane order in
+    // reverse for GL over; settled, clipped old and fading new phases remain ordered so old stays underneath.
+    // The saved host framebuffer receives premultiplied color before its later icon/label passes.
+    // Verification: headless real-tile MapKit draw submitted 10,873 splat triangles with zero GL errors;
+    // phone pixels and frame timing remain unverified.
+    renderAdvanced(gl,frame,now,entries,fadeStart) {
+      const target=this.targets,host=gl.getParameter(gl.DRAW_FRAMEBUFFER_BINDING),viewport=[...gl.getParameter(gl.VIEWPORT)];
+      gl.colorMask(true,true,true,true);gl.viewport(0,0,target.w,target.h);
+      gl.bindFramebuffer(gl.FRAMEBUFFER,target.meshFbo);gl.clearColor(0,0,0,0);gl.clearDepth(1);
+      gl.depthMask(true);gl.clear(gl.COLOR_BUFFER_BIT|gl.DEPTH_BUFFER_BIT);
+      gl.enable(gl.DEPTH_TEST);gl.depthFunc(gl.LEQUAL);gl.disable(gl.CULL_FACE);gl.disable(gl.BLEND);
+      gl.useProgram(this.advancedMesh);gl.uniformMatrix4fv(this.advancedMeshLoc.vp,false,new Float32Array(frame.vp));
+      gl.activeTexture(gl.TEXTURE0);gl.uniform1i(this.advancedMeshLoc.texture,0);
+      const meshQuery=this.beginQuery(gl,'meshMs',now);
+      for(let i=0;i<entries.length;i++){
+        if(i===fadeStart){gl.enable(gl.BLEND);gl.blendFunc(gl.ONE,gl.ONE_MINUS_SRC_ALPHA);
+          gl.enable(gl.POLYGON_OFFSET_FILL);gl.polygonOffset(-1,-1);}
+        const e=entries[i],t=e.tile;t.used=now;
+        this.uniformTile(gl,this.advancedMeshLoc,frame,t);
+        this.setClip(gl,this.advancedMeshLoc.clip,frame,e.clip);gl.uniform1f(this.advancedMeshLoc.alpha,e.alpha);
+        for(const p of t.parts){gl.bindVertexArray(p.vao);gl.bindTexture(gl.TEXTURE_2D,p.texture);gl.drawArrays(gl.TRIANGLES,0,p.count);}
+      }
+      this.endQuery(gl,meshQuery);gl.disable(gl.POLYGON_OFFSET_FILL);gl.disable(gl.BLEND);
+      gl.bindFramebuffer(gl.FRAMEBUFFER,target.splatFbo);gl.clearColor(0,0,0,0);gl.clear(gl.COLOR_BUFFER_BIT);
+      gl.depthMask(false);gl.enable(gl.BLEND);gl.blendFunc(gl.ONE,gl.ONE_MINUS_SRC_ALPHA);
+      gl.useProgram(this.advancedSplat);gl.uniformMatrix4fv(this.advancedSplatLoc.vp,false,new Float32Array(frame.vp));
+      const phases=[[],[],[]];
+      for(let ei=0;ei<entries.length;ei++){const entry=entries[ei],t=entry.tile;if(!t.splat)continue;
+        const items=phases[ei>=fadeStart?2:(entry.clip?1:0)];
+        const k=entry.clip||t.key,n=2**k.z,x0=wrap(k.x/n-frame.cx),x1=x0+1/n,
+          y0=1-(k.y+1)/n-frame.cyUp,y1=y0+1/n,transform=this.tileTransform(frame,t);
+        for(let g=0;g<t.groups.length;g+=6){const z0=(t.groups[g+4]+t.ground-frame.datum)*transform.scale,
+          z1=(t.groups[g+5]+t.ground-frame.datum)*transform.scale;
+          items.push({entry,tile:t,group:g,cx:(x0+x1)/2,cy:(y0+y1)/2,cz:(z0+z1)/2,
+            weight:Math.hypot(x1-x0,y1-y0),planes:[0,1,0,-y0,0,1,0,-y1,1,0,0,-x0,1,0,0,-x1]});}
+      }
+      const splatQuery=this.beginQuery(gl,'splatMs',now);let submitted=0;
+      for(const items of phases){
+        if(items.length>1)this.sortBucket(this.camera(frame),items,0,items.length);
+        for(let i=items.length-1;i>=0;i--){const item=items[i],t=item.tile,e=item.entry,g=item.group;
+          this.uniformTile(gl,this.advancedSplatLoc,frame,t);this.setClip(gl,this.advancedSplatLoc.clip,frame,e.clip);
+          gl.uniform1f(this.advancedSplatLoc.alpha,e.alpha);gl.uniform1f(this.advancedSplatLoc.c,t.groups[g]);
+          gl.uniform1f(this.advancedSplatLoc.pre,t.groups[g+1]);gl.bindVertexArray(t.splat.vao);
+          const first=t.groups[g+2],count=t.groups[g+3];gl.drawElements(gl.TRIANGLES,count,gl.UNSIGNED_INT,first*4);
+          submitted+=count/3;
+        }
+      }
+      this.endQuery(gl,splatQuery);gl.depthMask(true);
+      gl.bindFramebuffer(gl.FRAMEBUFFER,host);gl.viewport(...viewport);gl.disable(gl.DEPTH_TEST);
+      gl.useProgram(this.resolveProgram);gl.bindVertexArray(null);
+      gl.activeTexture(gl.TEXTURE0);gl.bindTexture(gl.TEXTURE_2D,target.meshTex);gl.uniform1i(this.resolveLoc.mesh,0);
+      gl.activeTexture(gl.TEXTURE1);gl.bindTexture(gl.TEXTURE_2D,target.splatTex);gl.uniform1i(this.resolveLoc.splat,1);
+      gl.blendFunc(gl.ONE,gl.ONE_MINUS_SRC_ALPHA);
+      const resolveQuery=this.beginQuery(gl,'resolveMs',now);
+      gl.drawArrays(gl.TRIANGLES,0,3);this.endQuery(gl,resolveQuery);
+      if(meshQuery||splatQuery||resolveQuery)this.lastQuery=now;
+      this.stats.submittedSplats=submitted;this.stats.groupItems=phases.reduce((n,items)=>n+items.length,0);
+    }
+    // Purpose: choose the full-quality path only when remotely enabled and its Worker/FBO contracts are ready.
+    // Invocation: ConsumerMapController's MapKit WebGLLayer render callback on satellite/hybrid 3D.
+    // Contract: failures return to the existing direct path; every upload and frame uses the latest camera.
+    // Verification: real MapKit headless GL probes; GitHub build and phone click path remain unverified.
+    render(gl,frame,now) {
+      if(!this.active)return;
+      this.initialize(gl);this.plan(frame,now);this.pump();this.uploads(gl);
+      const tiles=this.drawList(),quality=this.env.qualityEnabled?.()===true;
+      const host=gl.getParameter(gl.DRAW_FRAMEBUFFER_BINDING),viewport=[...gl.getParameter(gl.VIEWPORT)];
+      let advanced=false,fading=0;
+      if(quality&&this.sortUnavailable&&!this.advancedFailed){this.advancedFailed=true;
+        this.env.error('Flyover Worker unavailable; using direct path');}
+      if(quality&&tiles.length&&!this.advancedFailed&&this.ensureSorter()&&
+          this.initializeAdvanced(gl)&&this.ensureTargets(gl,frame)){
+        this.latchDatum(frame,tiles);
+        const draw=this.drawEntries(tiles,now);fading=draw.fading;
+        if(this.requestSorts(frame,draw.entries)){
+          try{this.renderAdvanced(gl,frame,now,draw.entries,draw.fadeStart);advanced=true;}
+          catch(error){this.advancedFailed=true;this.env.error('Flyover grouped draw failed: '+error);
+            this.freeTargets(gl);}
+        }
+      }
+      if(!advanced){
+        gl.bindFramebuffer(gl.FRAMEBUFFER,host);gl.viewport(...viewport);
+        this.renderDirect(gl,frame,now,tiles);
+        if(!quality||this.advancedFailed){this.advancedSeen=false;this.shownAt.clear();this.underOf.clear();
+          this.prevDraw=tiles;if(this.targets)this.freeTargets(gl);}
+        if(!quality&&this.advancedFailed){this.advancedFailed=false;this.env.recovered();}
+      }
       if(this.env.debug&&now-this.lastSummary>=2000){this.lastSummary=now;this.pollQueries(gl);
-        this.env.report(JSON.stringify({...this.stats,gpuBytes:this.gpuBytes,readyBytes:this.readyBytes,tiles:tiles.length,pending:this.pending.size,jobs:this.jobs.length}));
-        this.stats.uploads=0;this.stats.uploadedBytes=0;this.stats.uploadMs=0;
+        this.env.report(JSON.stringify({...this.stats,mode:advanced?'grouped':'direct',fading,
+          sortPending:[...this.tiles.values()].filter(t=>t.splat?.pending).length,
+          gpuBytes:this.gpuBytes,targetBytes:this.targets?.bytes||0,readyBytes:this.readyBytes,
+          tiles:tiles.length,pending:this.pending.size,jobs:this.jobs.length}));
+        this.stats.uploads=0;this.stats.uploadedBytes=0;this.stats.uploadMs=0;this.stats.sortRequests=0;
       }
     }
   }
