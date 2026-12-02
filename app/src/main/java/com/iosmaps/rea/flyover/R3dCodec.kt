@@ -86,6 +86,10 @@ object R3dCodec {
         fun alignWord() { pos = (pos + 31) and 31.inv() }
     }
 
+    /** Purpose: unpack Huff816 symbols for the R3D byte lanes.
+     * Invocation: decodeHuff calls this for each compressed lane or chain stage.
+     * Contract: preserve exact symbol count, padding, and malformed-stream errors.
+     * Verification: Claude's 19-tile old/new byte comparison; this port's Android runtime remains untested. */
     private fun decodeSymbols(data: ByteArray, width: Int, count: Int): ByteArray {
         if (count < 0 || count > 20_000_000) fail("unreasonable output count")
         if (data.size < 4) fail("truncated Huff816 header")
@@ -147,18 +151,7 @@ object R3dCodec {
         if (constant >= 0) {
             java.util.Arrays.fill(vals, constant); consumed = 0
         } else {
-            val bits = WordBits(data.sub(4 + at, data.size))
-            for (k in 0 until count) {
-                var node = 0
-                while (leaf[node] < 0) {
-                    val bit = bits.read(1).toInt()
-                    val next = if (bit == 0) c0[node] else c1[node]
-                    if (next < 0) fail("unmatched entropy code")
-                    node = next
-                }
-                vals[k] = leaf[node]
-            }
-            consumed = bits.pos
+            consumed = decodeEntropy(data, 4 + at, count, c0, c1, leaf, bitsArr.max(), vals)
         }
         val entropySize = data.size - (4 + at)
         if (entropySize != (consumed + 31) / 32 * 4) fail("entropy length differs from exact symbol consumption")
@@ -170,6 +163,75 @@ object R3dCodec {
         if (width == 8) for (k in 0 until count) out[k] = vals[k].toByte()
         else for (k in 0 until count) { out[2 * k] = vals[k].toByte(); out[2 * k + 1] = (vals[k] ushr 8).toByte() }
         return out
+    }
+
+    /**
+     * Fast entropy decode (2026-12-02, profiled on the box: the old loop called WordBits.read(1) per BIT, rebuilding a
+     * 32-bit word from 4 bytes each time = ~35% of R3D decode CPU). Same bit order (MSB-first inside little-endian 32-bit
+     * words), same output, same failures: a LUT_BITS-bit table resolves short codes in one lookup (filled by walking the
+     * same code tree), longer codes continue down the tree from the table's node, and anything unusual (stream end, an
+     * unmatched prefix) drops to the original bit-by-bit walk so the original checks and messages still apply.
+     * Returns the number of bits consumed (as WordBits.pos did).
+     * Invocation: decodeSymbols uses this for nonconstant Huff816 streams.
+     * Verification: Claude's 19-tile old/new byte comparison; this port's Android runtime remains untested.
+     */
+    private fun decodeEntropy(data: ByteArray, from: Int, count: Int, c0: IntArray, c1: IntArray, leaf: IntArray,
+                              maxBits: Int, out: IntArray): Int {
+        val nBytes = data.size - from
+        val words = IntArray(nBytes / 4) {
+            val s = from + 4 * it
+            (data[s].toInt() and 0xff) or ((data[s + 1].toInt() and 0xff) shl 8) or ((data[s + 2].toInt() and 0xff) shl 16) or ((data[s + 3].toInt() and 0xff) shl 24)
+        }
+        val availBits = words.size.toLong() * 32
+        val lutBits = maxBits.coerceIn(1, 10)
+        // entry: leaf -> (symbol shl 5) or length (length 1..lutBits); internal node at depth lutBits -> -(node + 2);
+        // unmatched prefix -> -1 (slow path reproduces the failure).
+        val lut = IntArray(1 shl lutBits) { -1 }
+        fun fill(node: Int, depth: Int, prefix: Int) {
+            if (leaf[node] >= 0) {
+                val lo = prefix shl (lutBits - depth); val hi = (prefix + 1) shl (lutBits - depth)
+                val e = (leaf[node] shl 5) or depth
+                for (i in lo until hi) lut[i] = e
+                return
+            }
+            if (depth == lutBits) { lut[prefix] = -(node + 2); return }
+            if (c0[node] >= 0) fill(c0[node], depth + 1, prefix shl 1)
+            if (c1[node] >= 0) fill(c1[node], depth + 1, (prefix shl 1) or 1)
+        }
+        fill(0, 0, 0)
+        fun bitAt(p: Long): Int = (words[(p ushr 5).toInt()] ushr (31 - (p and 31).toInt())) and 1
+        var pos = 0L
+        val slow = WordBits(data.sub(from, data.size))
+        for (k in 0 until count) {
+            var node = -1
+            if (pos + lutBits <= availBits) {
+                val w = (pos ushr 5).toInt(); val off = (pos and 31).toInt()
+                val hi = words[w].toLong() and 0xffffffffL
+                val lo = if (w + 1 < words.size) words[w + 1].toLong() and 0xffffffffL else 0L
+                val peek = ((((hi shl 32) or lo) shl off) ushr (64 - lutBits)).toInt()
+                val e = lut[peek]
+                if (e >= 0) { out[k] = e ushr 5; pos += e and 31; continue }
+                if (e <= -2) { node = -e - 2; pos += lutBits }
+            }
+            if (node < 0) {                       // original bit-by-bit walk (exact old behaviour and messages)
+                slow.pos = pos.toInt(); node = 0
+                while (leaf[node] < 0) {
+                    val bit = slow.read(1).toInt()
+                    val next = if (bit == 0) c0[node] else c1[node]
+                    if (next < 0) fail("unmatched entropy code")
+                    node = next
+                }
+                out[k] = leaf[node]; pos = slow.pos.toLong(); continue
+            }
+            while (leaf[node] < 0) {                // long code: continue down the tree from the table's node
+                if (pos + 1 > availBits) { slow.pos = pos.toInt(); slow.read(1) }   // raises the original truncation failure
+                val next = if (bitAt(pos) == 0) c0[node] else c1[node]
+                if (next < 0) fail("unmatched entropy code")
+                node = next; pos++
+            }
+            out[k] = leaf[node]
+        }
+        return pos.toInt()
     }
 
     // ---------------- BYET / J byte lanes (nativefree_bytes, nativefree_byet_jdescriptor) ----------------
@@ -752,18 +814,44 @@ object R3dCodec {
         return IntArray(pos.size) { val v = pos[it]; if (v < Int.MIN_VALUE || v > Int.MAX_VALUE) fail("int32 overflow"); v.toInt() }
     }
 
+    /**
+     * Pairs each directed edge (vertex -> next) with the earliest still-unpaired reverse edge, exactly like the original
+     * HashMap<Long, ArrayDeque<Int>> version (FIFO per edge key, empty lists kept). Profiled on the box 2026-12-02: that
+     * map was ~45% of R3D decode CPU - Long keys (a shl 32 or b) hash to a xor b, so an edge and its reverse always share
+     * a bucket and the map degraded into tree bins, plus a boxed Long/Int and an ArrayDeque per edge. This uses a
+     * primitive open-addressing table (mixed hash) with per-key FIFO linked lists in plain int arrays.
+     * Invocation: decodeMesh pairs topology corners before UV and position reconstruction.
+     * Verification: Claude's 19-tile old/new byte comparison; this port's Android runtime remains untested.
+     */
     private fun buildAdjacency(faces: IntArray): IntArray {
-        val pending = HashMap<Long, ArrayDeque<Int>>()
-        val opposite = IntArray(faces.size) { -1 }
-        for (corner in faces.indices) {
+        val n = faces.size
+        val opposite = IntArray(n) { -1 }
+        val cap = Integer.highestOneBit(maxOf(8, n * 2)) shl 1
+        val mask = cap - 1
+        val keys = LongArray(cap); val used = BooleanArray(cap)
+        val head = IntArray(cap); val tail = IntArray(cap)
+        val nextInList = IntArray(n)
+        fun slotOf(key: Long, create: Boolean): Int {
+            var h = key * -0x61c8864680b583ebL; h = h xor (h ushr 29)
+            var i = h.toInt() and mask
+            while (used[i]) { if (keys[i] == key) return i; i = (i + 1) and mask }
+            if (!create) return -1
+            used[i] = true; keys[i] = key; head[i] = -1; tail[i] = -1
+            return i
+        }
+        for (corner in 0 until n) {
             val vertex = faces[corner]; val other = faces[nextCorner(corner)]
-            val q = pending[(other.toLong() shl 32) or (vertex.toLong() and 0xffffffffL)]
-            if (q != null && q.isNotEmpty()) {
-                val earlier = q.removeFirst()
+            val q = slotOf((other.toLong() shl 32) or (vertex.toLong() and 0xffffffffL), false)
+            if (q >= 0 && head[q] >= 0) {
+                val earlier = head[q]
+                head[q] = nextInList[earlier]; if (head[q] < 0) tail[q] = -1
                 val a = prevCorner(earlier); val b = prevCorner(corner)
                 opposite[a] = b; opposite[b] = a
             } else {
-                pending.getOrPut((vertex.toLong() shl 32) or (other.toLong() and 0xffffffffL)) { ArrayDeque() }.addLast(corner)
+                val s = slotOf((vertex.toLong() shl 32) or (other.toLong() and 0xffffffffL), true)
+                nextInList[corner] = -1
+                if (tail[s] < 0) head[s] = corner else nextInList[tail[s]] = corner
+                tail[s] = corner
             }
         }
         return opposite

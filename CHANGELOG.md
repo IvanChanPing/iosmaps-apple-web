@@ -6,6 +6,8 @@
 
 - 2026-12-01 21:05 Preserve native place annotation identity during card selection; reuse existing POIs and reserve red fallback for explicit coordinate pins. Source syntax checked; GitHub build and real UI pending.
 
+- 2026-12-02 18:42 Port approved 2x Flyover R3D unpacker to the iOS web map; source diff checked, GitHub build and phone UI pending.
+
 ## 2026-12-01 17:44 UTC — Restore successful debug build configuration
 
 - Restore the workflow and three Gradle files exactly to commit `9089f25`, the previously successful debug configuration.
