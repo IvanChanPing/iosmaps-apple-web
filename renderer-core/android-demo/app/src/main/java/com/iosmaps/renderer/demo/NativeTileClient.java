@@ -75,6 +75,9 @@ public final class NativeTileClient {
     private volatile java.io.File decodedDir;
     private final java.util.concurrent.atomic.AtomicInteger decodedWrites = new java.util.concurrent.atomic.AtomicInteger();
     private final java.util.concurrent.atomic.AtomicInteger diskWrites = new java.util.concurrent.atomic.AtomicInteger();
+    private final java.util.concurrent.atomic.AtomicLongArray decodedDiagnosticCounts = new java.util.concurrent.atomic.AtomicLongArray(7);
+    private final java.util.concurrent.atomic.AtomicLong decodedDiagnosticWindow = new java.util.concurrent.atomic.AtomicLong();
+    private final java.util.concurrent.atomic.AtomicLong decodedDiagnosticMax = new java.util.concurrent.atomic.AtomicLong();
     /** Versioned, coalesced parent-place decodes; workers share names without retaining parent geometry. */
     private final java.util.concurrent.ConcurrentHashMap<String,
             java.util.concurrent.FutureTask<NativeMapGeometry.PlaceLabel[]>> placeSources = new java.util.concurrent.ConcurrentHashMap<>();
@@ -112,8 +115,9 @@ public final class NativeTileClient {
     /** A cached decoded tile, or null. Before the manifest is known any cached copy is used (offline reopen);
      *  once known, only a copy made from the same tileset versions. */
     NativeMapGeometry readDecoded(TileKey key) {
+        long diagnosticStarted = System.nanoTime();
         java.io.File file = decodedFile(key);
-        if (file == null || !file.isFile()) return null;
+        if (file == null || !file.isFile()) { decodedDiagnostic(0, diagnosticStarted); return null; }
         // Roads-missing-on-reopen fix (Claude 2026-12-01; user: "every time I open it the roads don't show for a min").
         // Build-12 log: all startup tiles came from this cache and gl direct/f stayed 0 for ~10 s, because the renderer
         // draws roads only once IosRoadStyles.loaded() != null and load() was reached only from fetch() (network path).
@@ -124,6 +128,7 @@ public final class NativeTileClient {
         IosRoadStyles styles;
         try { styles = IosRoadStyles.load(assets); }
         catch (IOException styleError) {
+            decodedDiagnostic(1, diagnosticStarted);
             DiagLog.log("map styles load failed " + styleError);
             return null;  // fetch reports the same missing/mismatched asset to the visible status owner
         }
@@ -131,12 +136,35 @@ public final class NativeTileClient {
                 new java.io.FileInputStream(file), 1 << 16))) {
             String stored = in.readUTF();
             String current = versionKey();
-            if (current != null && !current.equals(stored)) return null;
+            if (current != null && !current.equals(stored)) { decodedDiagnostic(2, diagnosticStarted); return null; }
             NativeMapGeometry g = NativeMapGeometry.readCache(in, styles);
             g.sourceVersion = stored;
             file.setLastModified(System.currentTimeMillis());
+            decodedDiagnostic(3, diagnosticStarted);
             return g;
-        } catch (IOException | RuntimeException bad) { file.delete(); return null; }
+        } catch (IOException | RuntimeException bad) {
+            // readCache uses this exact message for a magic OR format mismatch; do not call it format-only.
+            int reason = "Old decoded-tile cache".equals(bad.getMessage()) ? 4 : 5;
+            decodedDiagnostic(reason, diagnosticStarted);
+            if (!file.delete()) decodedDiagnosticCounts.incrementAndGet(6);
+            return null;
+        }
+    }
+    /** Purpose: distinguish cold/revision/header failures from successful decoded-cache rereads.
+     * Invocation: existing base workers after readDecoded outcomes. Contract: cumulative atomic counters,
+     * at most one short automatic upload line per second, no paths/credentials/error bodies or new I/O;
+     * headerRejected includes bad magic as well as old format. Verification: source-only, phone untested. */
+    private void decodedDiagnostic(int reason, long started) {
+        decodedDiagnosticCounts.incrementAndGet(reason);
+        long now = System.nanoTime(), elapsed = now - started;
+        decodedDiagnosticMax.accumulateAndGet(elapsed, Math::max);
+        long before = decodedDiagnosticWindow.get();
+        if (now - before < 1_000_000_000L || !decodedDiagnosticWindow.compareAndSet(before, now)) return;
+        DiagLog.log("decodedDiag v=1 absent=" + decodedDiagnosticCounts.get(0)
+                + " styleFailed=" + decodedDiagnosticCounts.get(1) + " revision=" + decodedDiagnosticCounts.get(2)
+                + " hit=" + decodedDiagnosticCounts.get(3) + " headerRejected=" + decodedDiagnosticCounts.get(4)
+                + " otherReadFailure=" + decodedDiagnosticCounts.get(5) + " deleteFailed=" + decodedDiagnosticCounts.get(6)
+                + " readWallMaxUs=" + decodedDiagnosticMax.get() / 1000);
     }
     /** Purpose: persist usable base geometry independently of optional name availability.
      * Invocation: base worker after UI hand-off; name workers never rewrite the base cache.

@@ -56,7 +56,24 @@ public final class TileStore {
         @Override protected int sizeOf(TileKey key, NativeMapGeometry value) {
             return (int) Math.min(Integer.MAX_VALUE, Math.max(1, value.byteSize()));
         }
+        @Override protected void entryRemoved(boolean evicted, TileKey key, NativeMapGeometry oldValue,
+                NativeMapGeometry newValue) {
+            if (evicted && !closed) {
+                diagnosticEvicted.put(key, SystemClock.uptimeMillis());
+                if (diagnosticEvicted.size() > MAX_REQUEST_KEYS)
+                    diagnosticEvicted.remove(diagnosticEvicted.keySet().iterator().next());
+                if (diagnosticSamples++ < 32) DiagLog.log("cacheEvictDiag v=1 key=" + key.z + "/" + key.x + "/" + key.y
+                        + " wanted=" + wantedSnapshot.contains(key) + " visible=" + visibleSnapshot.contains(key)
+                        + " pinned=" + pinned.containsKey(key) + " bytes=" + oldValue.byteSize());
+            }
+        }
     };
+    // Purpose: observe actual LruCache eviction/re-admission, not infer it from disk hits.
+    // Invocation: UI-owned cache callback and pump. Contract: 96 key/timestamp pairs, 32 detail samples;
+    // platform counters are cumulative and sampled at most once per second. No geometry retained.
+    // Verification: source-only analysis; actual phone eviction chronology remains to capture.
+    private final java.util.LinkedHashMap<TileKey, Long> diagnosticEvicted = new java.util.LinkedHashMap<>();
+    private long diagnosticWindow, diagnosticReloads, diagnosticSamples;
     private final java.util.Set<TileKey> inFlight = new java.util.HashSet<>();
     /** Read by workers: keys the camera still wants (replaced, never mutated, on each update). */
     private volatile java.util.Set<TileKey> wantedSnapshot = java.util.Collections.emptySet();
@@ -160,6 +177,14 @@ public final class TileStore {
     }
     private void pump() {
         if (closed) return;
+        long diagnosticNow = SystemClock.uptimeMillis();
+        if (diagnosticNow - diagnosticWindow >= 1000) {
+            diagnosticWindow = diagnosticNow;
+            DiagLog.log("cacheDiag v=1 bytes=" + cache.size() + " maxBytes=" + cache.maxSize()
+                    + " hits=" + cache.hitCount() + " misses=" + cache.missCount() + " evictions=" + cache.evictionCount()
+                    + " reloadAfterEvict=" + diagnosticReloads + " wanted=" + wanted.size()
+                    + " visible=" + visibleWanted.size() + " pinned=" + pinned.size() + " inFlight=" + inFlight.size());
+        }
         main.removeCallbacks(retry);
         long now = TileRetryPolicy.now();
         long wait = Long.MAX_VALUE;
@@ -173,6 +198,13 @@ public final class TileStore {
             long until = priorFailure == null ? 0 : priorFailure.until;
             if (until > now) { wait = Math.min(wait, until - now); continue; }
             inFlight.add(key);
+            Long evictedAt = diagnosticEvicted.remove(key);
+            if (evictedAt != null) {
+                diagnosticReloads++;
+                if (diagnosticSamples++ < 32) DiagLog.log("cacheReloadDiag v=1 key=" + key.z + "/" + key.x + "/" + key.y
+                        + " afterMs=" + (SystemClock.uptimeMillis() - evictedAt)
+                        + " visible=" + visibleSnapshot.contains(key));
+            }
             boolean visibleAtStart = visibleWanted.contains(key);
             long queued = SystemClock.uptimeMillis();
             worker.execute(() -> {
@@ -297,6 +329,7 @@ public final class TileStore {
         wantedSnapshot = java.util.Collections.emptySet(); visibleSnapshot = java.util.Collections.emptySet();
         source.close(); worker.shutdownNow(); placeWorker.shutdownNow();
         cache.evictAll(); pinned.clear(); wanted.clear(); failures.clear(); placeFailures.clear();
+        diagnosticEvicted.clear();
         visibleWanted.clear();
         sceneKeys.clear(); scene = java.util.Collections.emptyList(); sceneGeneration = -1;
     }

@@ -244,7 +244,19 @@ final class NativeGpuRenderer implements GLSurfaceView.Renderer {
                 lastLiveCount = 0; lastLiveIds = null; lastLiveParams = null; depthVersion++;
             }
             copyCamera(owner, labelCamera);
-            boolean labelsAgain = roadLabels.draw(value, drawn, width, height, z, labelCamera, depthVersion);
+            // Purpose: isolate the final label pass from existing geometry/upload timings.
+            // Invocation: same GL frame. Contract: balanced platform trace; wall time, not GPU completion;
+            // no extra frames or changes to label admission. Verification: source-only, phone untested.
+            long labelsStarted = System.nanoTime();
+            boolean labelsAgain;
+            android.os.Trace.beginSection("map.labels.draw");
+            try { labelsAgain = roadLabels.draw(value, drawn, width, height, z, labelCamera, depthVersion); }
+            finally {
+                android.os.Trace.endSection();
+                long labelsSpent = System.nanoTime() - labelsStarted;
+                perfLabelNanos += labelsSpent; perfLabelMax = Math.max(perfLabelMax, labelsSpent);
+            }
+            if (labelsAgain) perfLabelAgain++;
             perf(started, value.tiles.length);
             Runnable again = renderAgain;
             if ((deferredThisFrame > 0 || animating || liveAgain || labelsAgain) && again != null) again.run();
@@ -498,6 +510,7 @@ final class NativeGpuRenderer implements GLSurfaceView.Renderer {
     // Contract: GL-thread only, no UI I/O; heap is Java-used bytes, separate from native/GPU memory.
     // Verification: Java parse and source review; new APK/phone telemetry remains untested.
     private long perfWindow, perfFrames, perfNanos, perfMax, perfDirect, perfStencil, perfTiles, perfDeferred;
+    private long perfLabelNanos, perfLabelMax, perfLabelAgain;
     private void perf(long started, int tiles) {
         long spent = System.nanoTime() - started;
         long s = stats(owner);
@@ -513,6 +526,10 @@ final class NativeGpuRenderer implements GLSurfaceView.Renderer {
         if (now - perfWindow >= 1_000_000_000L) {
             Runtime runtime = Runtime.getRuntime();
             long javaHeapMB = (runtime.totalMemory() - runtime.freeMemory()) >> 20;
+            DiagLog.log("labelPassDiag v=1 frame=" + frame + " frames=" + perfFrames
+                    + " wallTotalUs=" + perfLabelNanos / 1000 + " wallMaxUs=" + perfLabelMax / 1000
+                    + " redrawRequests=" + perfLabelAgain);
+            perfLabelNanos = perfLabelMax = perfLabelAgain = 0;
             DiagLog.log(String.format(java.util.Locale.US,
                     "gl frames=%d avgMs=%.2f maxMs=%.2f tiles/f=%.1f direct/f=%.0f stencil/f=%.0f gpuCache=%d gpuMB=%d javaHeapMB=%d deferred=%d"
                     + " freshTiles=%d freshMaxMs=%.2f residentMaxMs=%.2f uploadMaxMs=%.2f stencilMaxMs=%.2f directMaxMs=%.2f"
