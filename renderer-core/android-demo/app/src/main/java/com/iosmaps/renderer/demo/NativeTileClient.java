@@ -61,6 +61,9 @@ public final class NativeTileClient {
     private volatile Manifest manifest;
     private volatile int generation;
     private long nextAuthRefresh;
+    private final java.util.concurrent.atomic.AtomicInteger diagnosticRequests = new java.util.concurrent.atomic.AtomicInteger();
+    private final java.util.concurrent.atomic.AtomicInteger diagnosticFailures = new java.util.concurrent.atomic.AtomicInteger();
+    private final java.util.concurrent.atomic.AtomicInteger diagnosticSuccesses = new java.util.concurrent.atomic.AtomicInteger();
     private final AssetManager assets;
     /** Raw-response disk cache (Claude 2026-12-01): one file per style/version/z/x/y, so revisiting an area
      *  or reopening the app skips the network. The tileset version is in the name, so a new Apple version
@@ -170,7 +173,13 @@ public final class NativeTileClient {
         final Tileset base, roads, surface, buildings;
         final int[] levels;
         final String identity;
-        Manifest(Tileset base, Tileset roads, Tileset surface, Tileset buildings) {
+        // Diagnostic identity belongs to this exact immutable credential snapshot, not the latest global one.
+        final String diagnosticIdentity;
+        private final String diagnosticToken; // redaction only; never included in diagnosticIdentity or logs
+        final long loadedAt = TileRetryPolicy.now();
+        Manifest(Tileset base, Tileset roads, Tileset surface, Tileset buildings, String diagnosticIdentity, String diagnosticToken) {
+            this.diagnosticIdentity = diagnosticIdentity;
+            this.diagnosticToken = diagnosticToken;
             this.base = base; this.roads = roads; this.surface = surface; this.buildings = buildings;
             levels = base.zooms.stream().mapToInt(Integer::intValue).toArray();
             identity = base.version + "_" + (roads == null ? "-" : roads.version) + "_"
@@ -415,7 +424,7 @@ public final class NativeTileClient {
                 return bytes;
             } catch (IOException unreadable) { file.delete(); }
         }
-        byte[] bytes = request(address, key, "style=" + style, tileVersion, auth);
+        byte[] bytes = request(address, key, "style=" + style, tileVersion, auth, current);
         trace.append(String.format(java.util.Locale.US, " s%d=net %.0fms %dB", style, (System.nanoTime() - t) / 1e6, bytes.length));
         if (file != null) storeOnDisk(file, bytes);
         return bytes;
@@ -445,7 +454,7 @@ public final class NativeTileClient {
         }
     }
 
-    private byte[] request(String address, TileKey key, String style, String tileVersion, String auth)
+    private byte[] request(String address, TileKey key, String style, String tileVersion, String auth, Manifest selectedManifest)
             throws IOException {
         if (closed) throw new IOException("Tile source closed");
         java.util.function.BooleanSupplier wanted = key == null ? () -> !closed : interest.get();
@@ -461,6 +470,8 @@ public final class NativeTileClient {
                     + style + "&size=2&scale=0&v=" + tileVersion);
             request.header("Maps-Auth-Token", auth);
         }
+        int diagnosticId = diagnosticRequests.incrementAndGet();
+        long requestStarted = System.nanoTime();
         okhttp3.Call call = HTTP.newCall(request.build());
         RequestInterest requestInterest = new RequestInterest(wanted);
         active.put(call, requestInterest);
@@ -468,6 +479,10 @@ public final class NativeTileClient {
             if (closed || !wanted.getAsBoolean()) throw new TileSkipped();
             try (okhttp3.Response response = call.execute()) {
                 int status = response.code();
+                boolean capture = status == 200 ? diagnosticSuccesses.getAndIncrement() < 4
+                        : diagnosticFailures.getAndIncrement() < 12;
+                if (capture) logHttpDiagnostic(diagnosticId, response, selectedManifest, manifest, key, style,
+                        tileVersion, auth, requestStarted, call.request().url().host());
                 if (status != 200) {
                     DiagLog.log("tileHttp status=" + status + " " + style + " key="
                             + (key == null ? "manifest" : key.z + "/" + key.x + "/" + key.y)
@@ -494,23 +509,109 @@ public final class NativeTileClient {
         } finally { active.remove(call); }
     }
 
+    /** Purpose: identify server rejection without exposing credentials or consuming successful tiles.
+     * Invocation: request worker after headers, at most 12 errors and 4 successes per client lifetime.
+     * Contract: existing auto-upload queue; no URL query/auth/cookie logging. Error preview is at most
+     * 1024 bytes with a 100ms deadline that never extends an existing deadline. Preview failure cannot
+     * replace the original HTTP status. Separate lines remain under DiagLog's 600-character ceiling.
+     * Verification: source/type analysis; actual phone rejection capture still requires this diagnostic build. */
+    private static void logHttpDiagnostic(int id, okhttp3.Response response, Manifest selected, Manifest latest,
+            TileKey key, String style, String version, String auth, long started, String initialHost) {
+        try {
+            String prefix = "tileDiag id=" + id;
+            DiagLog.log(prefix + " status=" + response.code() + " " + style + " key="
+                    + (key == null ? "manifest" : key.z + "/" + key.x + "/" + key.y)
+                    + " version=" + version + " host=" + initialHost
+                    + " finalHost=" + response.request().url().host() + " protocol=" + response.protocol()
+                    + " elapsedMs=" + (System.nanoTime() - started) / 1_000_000
+                    + " authFp=" + diagnosticHash(auth == null ? null : auth.getBytes(StandardCharsets.UTF_8)));
+            DiagLog.log(prefix + " wallMs=" + System.currentTimeMillis() + " "
+                    + (selected == null ? "manifestFetch=true" : selected.diagnosticIdentity
+                    + " manifestAgeMs=" + Math.max(0, TileRetryPolicy.now() - selected.loadedAt)));
+            if (latest != null && latest != selected)
+                DiagLog.log(prefix + " current=" + latest.diagnosticIdentity);
+            if (response.code() == 200) return;
+            for (String name : new String[] {"Date", "Content-Type", "Content-Length", "Server",
+                    "Via", "Age", "X-Cache", "Retry-After", "WWW-Authenticate"}) {
+                String value = response.header(name);
+                if (value != null) DiagLog.log(prefix + " header=" + name + " value=" + diagnosticText(value, auth,
+                        selected == null ? null : selected.diagnosticToken, latest == null ? null : latest.diagnosticToken));
+            }
+            okio.Timeout timeout = response.body().source().timeout();
+            boolean hadDeadline = timeout.hasDeadline();
+            long previousDeadline = hadDeadline ? timeout.deadlineNanoTime() : 0;
+            long previewDeadline = System.nanoTime() + java.util.concurrent.TimeUnit.MILLISECONDS.toNanos(100);
+            timeout.deadlineNanoTime(hadDeadline ? Math.min(previousDeadline, previewDeadline) : previewDeadline);
+            try (okhttp3.ResponseBody preview = response.peekBody(1024)) {
+                byte[] bytes = preview.bytes();
+                DiagLog.log(prefix + " previewBytes=" + bytes.length + " previewFp=" + diagnosticHash(bytes)
+                        + " limitBytes=1024");
+                DiagLog.log(prefix + " body=" + diagnosticText(new String(bytes, StandardCharsets.UTF_8), auth,
+                        selected == null ? null : selected.diagnosticToken, latest == null ? null : latest.diagnosticToken));
+            } catch (IOException | RuntimeException unavailable) {
+                DiagLog.log(prefix + " previewUnavailable=" + unavailable.getClass().getSimpleName());
+            } finally {
+                if (hadDeadline) timeout.deadlineNanoTime(previousDeadline); else timeout.clearDeadline();
+            }
+        } catch (RuntimeException unavailable) {
+            DiagLog.log("tileDiag id=" + id + " metadataUnavailable=" + unavailable.getClass().getSimpleName());
+        }
+    }
+
+    /** Purpose/Invocation: correlate request/manifest bytes using truncated SHA-256, never raw credentials.
+     * Contract: diagnostic-only; a missing digest cannot change fetch behavior. Verification: Java analysis. */
+    private static String diagnosticHash(byte[] bytes) {
+        if (bytes == null) return "none";
+        try {
+            byte[] digest = MessageDigest.getInstance("SHA-256").digest(bytes);
+            StringBuilder result = new StringBuilder(16);
+            for (int i = 0; i < 8; i++) result.append(String.format(java.util.Locale.US, "%02x", digest[i] & 255));
+            return result.toString();
+        } catch (GeneralSecurityException unavailable) { return "unavailable"; }
+    }
+
+    /** Purpose/Invocation: minimize server-controlled text before it enters the automatic diagnostic queue.
+     * Contract: redact exact sent auth/known manifest tokens, credential fields, URLs, IPs, emails and opaque words BEFORE
+     * truncation; flatten control characters. No request headers or full URLs are dumped.
+     * Verification: Java analysis; this deliberately loses long server identifiers to protect credentials. */
+    private static String diagnosticText(String value, String auth, String... knownTokens) {
+        if (value == null) return "none";
+        String safe = auth == null || auth.isEmpty() ? value : value.replace(auth, "[redacted]");
+        for (String token : knownTokens)
+            if (token != null && !token.isEmpty()) safe = safe.replace(token, "[redacted]");
+        safe = safe.replaceAll("(?i)(?:bearer\\s+|(?:token|authorization|signature|cookie|secret|password|api[-_]?key)\\s*[:=]\\s*)[^\\s<>,;]+", "[redacted]")
+                .replaceAll("https?://[^\\s<>]+", "[url]")
+                .replaceAll("[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+", "[email]")
+                .replaceAll("\\b[0-9]{1,3}(?:\\.[0-9]{1,3}){3}\\b", "[ip]")
+                .replaceAll("[A-Za-z0-9_+/=%.-]{12,}", "[opaque]")
+                .replaceAll("[\\p{Cntrl}]+", " ");
+        return safe.length() > 384 ? safe.substring(0, 384) : safe;
+    }
+
     // Refresh credentials once per generation: workers that saw the same expired credentials wait here,
     // and only the first one re-reads the manifest; the rest reuse its result.
     private synchronized void refreshIfStale(int seen) throws IOException {
-        if (generation != seen && manifest != null) return;
+        if (generation != seen && manifest != null) {
+            DiagLog.log("tileDiag refresh=coalesced seen=" + seen + " current=" + generation);
+            return;
+        }
         // Shared cooldown stops many different rejected tile keys repeatedly refreshing one manifest.
         long now = TileRetryPolicy.now();
         if (now < nextAuthRefresh) {
+            DiagLog.log("tileDiag refresh=cooldown generation=" + generation + " remainingMs=" + (nextAuthRefresh - now));
             if (manifest == null) throw new IOException("Manifest retry pending");
             return;
         }
         nextAuthRefresh = now + TileRetryPolicy.FIRST_RETRY_MS;
+        DiagLog.log("tileDiag refresh=start generation=" + generation);
         refresh();
         generation++;
+        DiagLog.log("tileDiag refresh=done generation=" + generation + " " + manifest.diagnosticIdentity);
     }
 
     private void refresh() throws IOException {
-        CodedInputStream input = CodedInputStream.newInstance(request(MANIFEST, null, null, null, null));
+        byte[] manifestBytes = request(MANIFEST, null, null, null, null, null);
+        CodedInputStream input = CodedInputStream.newInstance(manifestBytes);
         String token = null;
         List<byte[]> candidates = new ArrayList<>();
         for (int tag; (tag = input.readTag()) != 0;) {
@@ -583,7 +684,9 @@ public final class NativeTileClient {
             baseFound = true;
         }
         if (!baseFound) throw new IOException("No supported native vector tileset");
-        Manifest next = new Manifest(baseSet, roadSet, surfaceSet, buildingSet);
+        Manifest next = new Manifest(baseSet, roadSet, surfaceSet, buildingSet,
+                "manifestFp=" + diagnosticHash(manifestBytes) + " tokenFp="
+                        + diagnosticHash(token.getBytes(StandardCharsets.UTF_8)) + " generation=" + (generation + 1), token);
         manifest = next;
         levels = next.levels;
         java.io.File dir = disk;

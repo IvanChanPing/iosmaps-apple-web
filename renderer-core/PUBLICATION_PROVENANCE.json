@@ -1,5 +1,10 @@
 {
-  "boundary": "Publication only. No fixes, compilation, or phone performance verification. Existing GitHub base files preserved.",
+  "boundary": "Original snapshot plus bounded HTTP diagnostics and64KiB automatic-upload batches. No tile scheduling/rendering fix. Source/type and retained-real-data helper checks passed; diagnostic APK and phone capture not built/tested.",
+  "diagnostic_base_commit": "9867223cfd71ac0e18609b7ba615142cf6522ca0",
+  "diagnostic_changes": [
+    "renderer-core/android-demo/app/src/main/java/com/iosmaps/renderer/demo/NativeTileClient.java",
+    "renderer-core/android-demo/app/src/main/java/com/iosmaps/renderer/demo/DiagLog.java"
+  ],
   "excluded": [
     {
       "bytes": 8282,
@@ -1638,11 +1643,13 @@
       "sha256": "286b5283525316901c2a5052482da5d80de0ae7662a6a3476b1edf8db546a107"
     },
     {
-      "bytes": 7193,
-      "git_blob_sha1": "714fa9b8f4b60f07b1887ed6cd76c60af48ceddf",
+      "bytes": 8286,
+      "git_blob_sha1": "702d65d793fddf7a634e9b01ae5a1d0fda86736b",
       "mode": "100644",
+      "original_git_blob_sha1": "714fa9b8f4b60f07b1887ed6cd76c60af48ceddf",
+      "original_sha256": "26723a8c0bb6049b75afb73e719e57e1ca47700cee5f7483ddedc7f73229a22a",
       "path": "renderer-core/android-demo/app/src/main/java/com/iosmaps/renderer/demo/DiagLog.java",
-      "sha256": "26723a8c0bb6049b75afb73e719e57e1ca47700cee5f7483ddedc7f73229a22a"
+      "sha256": "931dd010fa3a6874dc261d82b68d779021a2546b423ae346cda215841b783942"
     },
     {
       "bytes": 4788,
@@ -1743,11 +1750,13 @@
       "sha256": "841958b432dd18a6373d2daa2a3a74a4090ba261b41b202d14b2bffd2e359159"
     },
     {
-      "bytes": 38589,
-      "git_blob_sha1": "fe5bb4bbe5b8514f3f2f4ecffc579ea324c95e95",
+      "bytes": 46563,
+      "git_blob_sha1": "058dbb0573a1afa7ab3e0377bc42a88ac4e3d166",
       "mode": "100644",
+      "original_git_blob_sha1": "fe5bb4bbe5b8514f3f2f4ecffc579ea324c95e95",
+      "original_sha256": "fdaa52c5456d2d27abe16c739736a5a345c178b4ba3bd6f92cd1917f0ad0f4bf",
       "path": "renderer-core/android-demo/app/src/main/java/com/iosmaps/renderer/demo/NativeTileClient.java",
-      "sha256": "fdaa52c5456d2d27abe16c739736a5a345c178b4ba3bd6f92cd1917f0ad0f4bf"
+      "sha256": "5ba58b31d4c526886b0616269fb4b33773951c8bd2db086b227a341b67a55df7"
     },
     {
       "bytes": 3212,
@@ -2158,8 +2167,8 @@
   ],
   "included_count": 113,
   "remote_base_commit": "f137fd3310b3d7a71a257c9973c424b65c9e7430",
-  "source_bytes_modified": false,
+  "source_bytes_modified": true,
   "source_commit": "46ee5652d3e592e9a52e54decd810e8d136faf7d",
   "source_files_total": 283,
-  "timestamp_utc": "2026-12-03 17:27"
+  "timestamp_utc": "2026-12-03 18:02"
 }

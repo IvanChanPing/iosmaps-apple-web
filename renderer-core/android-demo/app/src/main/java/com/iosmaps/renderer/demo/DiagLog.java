@@ -18,13 +18,15 @@ import java.util.ArrayDeque;
  * (https://204-168-163-118.sslip.io/imelog/iosmaps-renderer-perf) so the developer reads the trace
  * without the user forwarding anything. Lines also go to logcat under tag DBG/perf.
  * Contract: log() never blocks the caller (main or GL thread); queue drops oldest past 3000 lines;
- * upload runs on its own daemon thread bound to a validated INTERNET network; failures are dropped.
+ * upload runs on its own daemon thread bound to a validated INTERNET network; failed batches are requeued.
  * Removal: this class and every DiagLog.log call are temporary (debugging-mode Phase 3 strips them).
  */
 final class DiagLog {
     private static final String ENDPOINT = "https://204-168-163-118.sslip.io/imelog/iosmaps-renderer-perf";
     private static final int MAX_QUEUE = 3000, MAX_LINE = 600;
     private static final int MAX_FRAME_LINE = 8192, MAX_QUEUE_CHARS = MAX_QUEUE * MAX_LINE;
+    // 64KiB payload plus a bounded recovery line stays below the collector's verified 128KiB ceiling.
+    private static final int MAX_BATCH_BYTES = 64 * 1024;
     private static final ArrayDeque<String> queue = new ArrayDeque<>();
     private static int queueChars;   // guarded by queue; extended summaries must not enlarge the old aggregate RAM bound
     private static volatile ConnectivityManager connectivity;
@@ -42,7 +44,7 @@ final class DiagLog {
         uploader = new Thread(DiagLog::run, "diag-upload");
         uploader.setDaemon(true);
         uploader.start();
-        log("session start build=20 model=" + Build.MODEL + " sdk=" + Build.VERSION.SDK_INT
+        log("session start build=20 diag=tile-auth-v1 model=" + Build.MODEL + " sdk=" + Build.VERSION.SDK_INT
                 + " cpus=" + Runtime.getRuntime().availableProcessors()
                 + " maxMemMB=" + (Runtime.getRuntime().maxMemory() >> 20));
     }
@@ -63,13 +65,24 @@ final class DiagLog {
         }
     }
 
+    /** Purpose: deliver bounded diagnostic batches through the existing uploader without HTTP413 loops.
+     * Invocation: diag-upload daemon every three seconds. Contract: dequeue at most 64KiB UTF-8;
+     * remaining lines stay queued, failure requeues only this batch within the existing aggregate bound.
+     * Verification: source/type analysis and collector limit read; phone delivery requires diagnostic build. */
     private static void run() {
         while (true) {
             try { Thread.sleep(3000); } catch (InterruptedException e) { return; }
             StringBuilder body = new StringBuilder();
             synchronized (queue) {
-                while (!queue.isEmpty()) body.append(queue.pollFirst()).append('\n');
-                queueChars = 0;
+                int batchBytes = 0;
+                while (!queue.isEmpty()) {
+                    String line = queue.peekFirst();
+                    int bytes = line.getBytes(StandardCharsets.UTF_8).length + 1;
+                    if (batchBytes + bytes > MAX_BATCH_BYTES) break;
+                    queue.removeFirst(); queueChars -= line.length();
+                    body.append(line).append('\n');
+                    batchBytes += bytes;
+                }
             }
             if (body.length() == 0) continue;
             // No silent loss (Claude 2026-12-01: builds 16-19 delivered nothing and every error was swallowed + the batch
@@ -77,7 +90,7 @@ final class DiagLog {
             // the exact error, show it once on screen, and report it inside the first batch that gets through.
             String text = body.toString();
             if (failedBatches > 0 && lastError != null)
-                text = "upload recovered after " + failedBatches + " failed batches; last error: " + lastError + "\n" + text;
+                text = "upload recovered after " + failedBatches + " failed batches; last error: " + lastError.substring(0, Math.min(384, lastError.length())) + "\n" + text;
             String error = post(text, validatedNetwork());
             if (error != null) error = error + " | default route: " + post(text, null);
             if (error == null || error.endsWith("default route: null")) {
@@ -106,7 +119,9 @@ final class DiagLog {
             c.setConnectTimeout(10000); c.setReadTimeout(10000);
             c.setRequestProperty("X-Device", Build.MODEL);
             c.setRequestProperty("Content-Type", "text/plain; charset=utf-8");
-            try (OutputStream out = c.getOutputStream()) { out.write(text.getBytes(StandardCharsets.UTF_8)); }
+            byte[] bytes = text.getBytes(StandardCharsets.UTF_8);
+            c.setFixedLengthStreamingMode(bytes.length);
+            try (OutputStream out = c.getOutputStream()) { out.write(bytes); }
             int code = c.getResponseCode(); c.disconnect();
             return code >= 200 && code < 300 ? null : "HTTP " + code;
         } catch (Exception e) {
