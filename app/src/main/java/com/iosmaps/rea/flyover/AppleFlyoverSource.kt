@@ -3,14 +3,16 @@ package com.iosmaps.rea.flyover
 import java.io.ByteArrayInputStream
 import java.io.File
 import java.io.IOException
-import java.net.HttpURLConnection
 import java.net.URI
-import java.net.URL
 import java.security.MessageDigest
 import java.security.SecureRandom
 import java.util.Base64
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.Executors
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicInteger
+import okhttp3.OkHttpClient
+import okhttp3.Request
 import java.util.zip.GZIPInputStream
 import javax.crypto.Cipher
 import javax.crypto.spec.IvParameterSpec
@@ -45,22 +47,35 @@ import kotlin.math.sqrt
 class AppleFlyoverSource(private val cacheDir: File, private val log: (String) -> Unit) {
 
     class Part(val verts: FloatArray, val count: Int, val heic: ByteArray)
-    /** splats: count*3 corners x 16 bytes (3 f32 east/north/h little-endian + RGBA u8). */
-    // Purpose/Contract: retain the ellipsoid ground removed from vertices so every renderer can use one shared datum.
-    // Invocation: loadTile -> prepared stream -> mesh/splat draw. Verification: real-tile height accounting and CI.
+    /** Purpose: carry every splat height layer without a shader uniform-array cap.
+     * Invocation: FlyoverWebTiles writes this into the versioned WebView stream after source.loadTile.
+     * Contract: splats retain 16-byte xyz/RGBA corners; groups are six floats each:
+     * c, rounded alphaPreFactor, firstVert, vertCount, zMin and zMax relative to ground.
+     * Verification: current v1490 shading layout was read; WebView/device render remains unverified. */
     class Tile(val centreLat: Double, val centreLon: Double, val parts: List<Part>, val splats: ByteArray, val splatVerts: Int,
-               val heights: List<Int>, val layers: List<Int>, val ground: Double)
+               val splatGroups: FloatArray, val ground: Double, val heights: List<Int>, val layers: List<Int>)
+    private class Layer(val geo: DoubleArray, val mesh: R3dCodec.Mesh?, val heic: List<ByteArray>,
+                        val soup: R3dCodec.Soup, val shading: FloatArray?)
 
     private val rng = SecureRandom()
-    private val fetchPool = Executors.newFixedThreadPool(8) { r -> Thread(r, "flyover-apple").apply { isDaemon = true } }
+    private val fetchPool = Executors.newFixedThreadPool(16) { r -> Thread(r, "flyover-apple").apply { isDaemon = true; priority = Thread.MIN_PRIORITY } }
+    private val client = OkHttpClient.Builder().connectTimeout(15, TimeUnit.SECONDS).readTimeout(30, TimeUnit.SECONDS).build()
     private val indexCache = ConcurrentHashMap<Long, IntArray>()
-    private val emptyMemo = ConcurrentHashMap.newKeySet<String>()
+    private val emptyMemo = ConcurrentHashMap<String, Long>()
+    private val rawWrites = AtomicInteger()
+    private val rawCacheLock = Any()
     @Volatile private var manifestAt = 0L
     @Volatile private var styles: Map<Int, Pair<String, Long>> = emptyMap()
     @Volatile private var token = ""
     private val rawDir = File(cacheDir, "flyover-r3d").apply { mkdirs() }
 
-    fun shutdown() = fetchPool.shutdownNow()
+    /** Purpose/Invocation: renderer teardown cancels this source's own requests and releases pooled connections.
+     * Contract: the HTTP client is never shared with another feature; no app-global networking is shut down.
+     * Verification: owner/caller lifecycle review and GitHub compilation. */
+    fun shutdown() {
+        fetchPool.shutdownNow(); client.dispatcher.cancelAll(); client.connectionPool.evictAll()
+        client.dispatcher.executorService.shutdown()
+    }
 
     // ---------------- manifest + signing ----------------
     private fun pbFields(b: ByteArray): List<Pair<Int, Any>> {
@@ -119,22 +134,21 @@ class AppleFlyoverSource(private val cacheDir: File, private val log: (String) -
         return base + (if ('?' in base) "&" else "?") + "style=$style&v=$ver&region=0&z=$z&x=$x&y=$y&h=$h"
     }
 
-    /** GET with 3 tries for network errors / 429 / 5xx. Returns null for 204/404, gunzipped body otherwise. */
+    /** Purpose: reuse the Google donor's shared HTTP/2-capable client across all height slices.
+     * Invocation: manifest and signed Apple tile requests, away from the UI thread.
+     * Contract: retain bounded retry/timeouts and close every response; null only for204/404.
+     * Verification: actual Apple source probe and GitHub compilation; phone timing separate. */
     private fun http(url: String): ByteArray? {
         var last: Exception? = null
         for (attempt in 0 until 3) {
             try {
-                val c = URL(url).openConnection() as HttpURLConnection
-                c.connectTimeout = 15_000; c.readTimeout = 30_000
-                val code = c.responseCode
-                if (code == 204 || code == 404) { c.errorStream?.close(); return null }
-                if (code != 200) {
-                    c.errorStream?.close()
-                    if (code == 429 || code >= 500) { last = IOException("HTTP $code"); Thread.sleep(500L * (attempt + 1)); continue }
-                    throw IOException("HTTP $code")
+                client.newCall(Request.Builder().url(url).build()).execute().use { response ->
+                    val code = response.code
+                    if (code == 204 || code == 404) return null
+                    if (code != 200) throw IOException("HTTP $code")
+                    val body = response.body?.bytes() ?: ByteArray(0)
+                    return if (body.size >= 2 && body[0] == 0x1f.toByte() && body[1] == 0x8b.toByte()) GZIPInputStream(ByteArrayInputStream(body)).use { it.readBytes() } else body
                 }
-                val body = c.inputStream.use { it.readBytes() }
-                return if (body.size >= 2 && body[0] == 0x1f.toByte() && body[1] == 0x8b.toByte()) GZIPInputStream(ByteArrayInputStream(body)).use { it.readBytes() } else body
             } catch (e: IOException) { last = e; if (attempt < 2) Thread.sleep(500L * (attempt + 1)) }
         }
         throw last ?: IOException("request failed")
@@ -143,12 +157,16 @@ class AppleFlyoverSource(private val cacheDir: File, private val log: (String) -
     /** One Apple tile body (disk cached); empty array = Apple has nothing at this (z,x,y,h). */
     fun appleTile(style: Int, z: Int, x: Int, y: Int, h: Int): ByteArray {
         val name = "s${style}_${z}_${x}_${y}_$h"
-        if (name in emptyMemo) return ByteArray(0)
+        val now = System.currentTimeMillis()
+        emptyMemo[name]?.let { if (now - it < 600_000L) return ByteArray(0) else emptyMemo.remove(name, it) }
         val f = File(rawDir, "$name.bin")
-        if (f.exists()) return f.readBytes()
+        if (f.exists()) { f.setLastModified(now); return f.readBytes() }
         manifest()
         val body = http(sign(tileUrl(style, z, x, y, h)))
-        if (body == null || body.isEmpty()) { emptyMemo.add(name); return ByteArray(0) }
+        if (body == null || body.isEmpty()) {
+            if (emptyMemo.size >= 4096) emptyMemo.entries.minByOrNull { it.value }?.let { emptyMemo.remove(it.key, it.value) }
+            emptyMemo[name] = now; return ByteArray(0)
+        }
         // A recreated WebView can finish the same raw request as its old owner. Use a private staging file
         // so concurrent complete bodies cannot truncate each other's cache entry; publish within rawDir.
         val tmp = File.createTempFile("$name-", ".tmp", rawDir)
@@ -156,7 +174,23 @@ class AppleFlyoverSource(private val cacheDir: File, private val log: (String) -
             tmp.writeBytes(body)
             if (!tmp.renameTo(f)) throw IOException("Raw tile cache publication failed")
         } finally { tmp.delete() }
+        if (rawWrites.incrementAndGet() % 32 == 0) trimRawCache(f)
         return body
+    }
+
+    /** Purpose/Invocation: bound raw Apple retention with the donor's200MB LRU policy after32 writes.
+     * Contract: completed bodies only; retain the just-written file and atomically published inputs.
+     * Empty replies expire after10min in bounded RAM instead of becoming permanent cache holes.
+     * Verification: cache-hit source tests and scoped size/accounting review; no atlas quality change. */
+    private fun trimRawCache(current: File) = synchronized(rawCacheLock) {
+        val files = rawDir.listFiles { f -> f.extension == "bin" }.orEmpty().sortedBy { it.lastModified() }
+        var bytes = files.sumOf { it.length() }
+        if (bytes <= 200_000_000L) return@synchronized
+        for (file in files) {
+            if (bytes <= 160_000_000L) break
+            if (file == current) continue
+            val size = file.length(); if (file.delete()) bytes -= size
+        }
     }
 
     // ---------------- height layers ----------------
@@ -186,10 +220,15 @@ class AppleFlyoverSource(private val cacheDir: File, private val log: (String) -
     }
 
     // ---------------- whole tile ----------------
-    /** Everything Apple has for this tile, or null if nothing (no layer has data). Blocks: call off the main thread. */
-    fun loadTile(z: Int, x: Int, y: Int): Tile? {
+    /** Purpose: retain completed downloads but skip obsolete R3D decode, as in the Google loader.
+     * Invocation: FlyoverWebTiles supplies current camera demand on a network thread.
+     * Contract: null means proven empty; cancellation is distinct and never cached as empty.
+     * Check demand after download and between layers; a default keeps standalone decoder callers valid.
+     * Verification: real cached Apple input with cancelled/current demand; Android compiled on GitHub. */
+    fun loadTile(z: Int, x: Int, y: Int, wanted: () -> Boolean = { true }): Tile? {
         val hs = heightCandidates(z, x, y)
         val bodies = hs.map { h -> fetchPool.submit<Pair<Int, ByteArray>> { h to appleTile(98, z, x, y, h) } }.map { it.get() }
+        if (!wanted()) throw java.util.concurrent.CancellationException("Obsolete Flyover decode")
         val layers = bodies.filter { R3dCodec.isR3d(it.second) }.sortedBy { it.first }
         if (layers.isEmpty()) return null
         val n = 1 shl z
@@ -198,11 +237,14 @@ class AppleFlyoverSource(private val cacheDir: File, private val log: (String) -
         val mLon = 111320.0 * cos(Math.toRadians(clat))
         val parts = ArrayList<Part>()
         val splatChunks = ArrayList<FloatArray>(); val splatColours = ArrayList<ByteArray>()
+        val groups = ArrayList<FloatArray>()
         var ground = Double.NaN
         val decoded = layers.map { (_, raw) ->
+            if (!wanted()) throw java.util.concurrent.CancellationException("Obsolete Flyover layer")
             val s = R3dCodec.dissect(raw)
             val heic = R3dCodec.findHeicPayloads(raw)
-            Triple(R3dCodec.georeference(raw), R3dCodec.decodeMesh(raw, s, heic.firstOrNull()) to heic, R3dCodec.decodeSoup(raw, s))
+            Layer(R3dCodec.georeference(raw), R3dCodec.decodeMesh(raw, s, heic.firstOrNull()), heic,
+                R3dCodec.decodeSoup(raw, s), R3dCodec.splatShading(raw))
         }
         fun enu(g: DoubleArray, p: FloatArray): DoubleArray {      // xyz local (count*3) -> east,north,h (count*3)
             val out = DoubleArray(p.size)
@@ -221,11 +263,14 @@ class AppleFlyoverSource(private val cacheDir: File, private val log: (String) -
             }
             return out
         }
-        for ((g, meshHeic, soup) in decoded) {
-            val (mesh, heic) = meshHeic
+        for (layer in decoded) {
+            if (!wanted()) throw java.util.concurrent.CancellationException("Obsolete Flyover geometry")
+            val g = layer.geo; val mesh = layer.mesh; val heic = layer.heic; val soup = layer.soup
+            var zMin = Double.POSITIVE_INFINITY; var zMax = Double.NEGATIVE_INFINITY
             if (mesh != null && heic.isNotEmpty()) {
                 val e = enu(g, mesh.positions)
                 if (ground.isNaN()) ground = percentile2(DoubleArray(e.size / 3) { e[3 * it + 2] })
+                for (i in 0 until e.size / 3) { zMin = minOf(zMin, e[3 * i + 2]); zMax = maxOf(zMax, e[3 * i + 2]) }
                 val v = FloatArray(mesh.faces.size * 5)
                 for (c in mesh.faces.indices) {
                     val p = mesh.faces[c]; val t = mesh.uvIndices[c]
@@ -250,7 +295,15 @@ class AppleFlyoverSource(private val cacheDir: File, private val log: (String) -
                     for (j in 0 until 9) pos[9 * k + j] = e[9 * i + j].toFloat()
                     System.arraycopy(rgba, 4 * i, col, 4 * k, 4)
                 }
-                splatChunks.add(pos); splatColours.add(col)
+                if (keep.isNotEmpty()) {
+                    for (i in 0 until pos.size / 3) { zMin = minOf(zMin, pos[3 * i + 2].toDouble()); zMax = maxOf(zMax, pos[3 * i + 2].toDouble()) }
+                    val sh = layer.shading?.takeIf { it[0].isFinite() && it[1].isFinite() && it[0] > 0f && it[0] <= 16f && it[1] > 0f }
+                        ?: throw IOException("Missing splat shading constants in $z/$x/$y")
+                    val first = splatChunks.sumOf { it.size / 3 }
+                    groups.add(floatArrayOf(toHalf(sh[0]), toHalf(Math.pow(sh[1].toDouble(), sh[0].toDouble()).toFloat()),
+                        first.toFloat(), (pos.size / 3).toFloat(), zMin.toFloat(), zMax.toFloat()))
+                    splatChunks.add(pos); splatColours.add(col)
+                }
             }
         }
         if (ground.isNaN()) {
@@ -258,6 +311,7 @@ class AppleFlyoverSource(private val cacheDir: File, private val log: (String) -
             if (hs2.isEmpty()) return null
             ground = percentile2(hs2.toDoubleArray())
         }
+        for (group in groups) { group[4] = (group[4] - ground).toFloat(); group[5] = (group[5] - ground).toFloat() }
         val verts = splatChunks.sumOf { it.size / 3 }
         val sb = java.nio.ByteBuffer.allocate(verts * 16).order(java.nio.ByteOrder.LITTLE_ENDIAN)
         for ((pos, col) in splatChunks.zip(splatColours)) {
@@ -267,7 +321,19 @@ class AppleFlyoverSource(private val cacheDir: File, private val log: (String) -
             }
         }
         if (parts.isEmpty() && verts == 0) return null
-        return Tile(clat, clon, parts, sb.array(), verts, hs, layers.map { it.first }, ground)
+        return Tile(clat, clon, parts, sb.array(), verts,
+            groups.fold(FloatArray(0)) { all, group -> all + group }, ground, hs, layers.map { it.first })
+    }
+
+    /** Purpose: match Metal half precision for the two splat alpha constants.
+     * Invocation: loadTile records each layer's c and alphaPreFactor before WebGL upload.
+     * Contract: ties round to even within the normal half range; values outside it stay unchanged.
+     * Verification: source formula and existing Google Flyover oracle checks; WebView pixels remain unverified. */
+    private fun toHalf(v: Float): Float {
+        val bits = v.toRawBits(); val magnitude = bits and 0x7fffffff
+        if (magnitude < 0x38800000 || magnitude > 0x477fefff) return v
+        val rounded = magnitude + 0xfff + ((magnitude ushr 13) and 1)
+        return Float.fromBits((bits and Int.MIN_VALUE) or (rounded and 0x7fffe000))
     }
 
     private fun frac(v: Float): Float { val f = v - Math.floor(v.toDouble()).toFloat(); return if (f >= 1f) 0f else f }

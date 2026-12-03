@@ -1027,6 +1027,22 @@ object R3dCodec {
         return d
     }
 
+    /** Purpose: read the per-layer splat constants from the R3D container without changing mesh decoding.
+     * Invocation: AppleFlyoverSource calls this for each decoded height layer with visible splats.
+     * Contract: section one field two contains the georeference plus c/base; field three contains light values.
+     * Return null for a valid unknown layout so the caller can reject an unshaded layer; malformed bounds throw.
+     * Verification: the layout and c=1.5/base=28 were read from a live v1490 tile; Android UI remains unverified. */
+    fun splatShading(b: ByteArray): FloatArray? {
+        if (!isR3d(b)) return null
+        val top = tlv(b, 11, b.size)
+        if (tags(top) != listOf(1, 2, 3)) return null
+        val fields = tlv(b, top[0][1] + 1, top[0][1] + top[0][2])
+        if (tags(fields) != listOf(1, 1, 4, 2, 3) || fields[1][2] != 106 || fields[2][2] != 24) return null
+        val values = fields[1][1]; val light = fields[2][1]
+        return floatArrayOf(f32(b, values + 98), f32(b, values + 102), f32(b, light), f32(b, light + 4),
+            f32(b, light + 8), f32(b, light + 12), f32(b, light + 16), f32(b, light + 20))
+    }
+
     // ---------------- style-100 C3MM v2 height index (c3mm_v2_parser.parse, include_cells) ----------------
     /** Occupied z17 cells of a z13 area, packed as (lx shl 16) or (ly shl 8) or h17; checks the index's own tile. */
     fun heightCells(b: ByteArray, z13x: Int, z13y: Int): IntArray {

@@ -65,5 +65,9 @@ dependencies {
     implementation("com.google.protobuf:protobuf-javalite:3.22.3")
     // R3dCodec uses the donor's XZ/LZMA implementation for phone-side Flyover decoding.
     implementation("org.tukaani:xz:1.10")
+    // Purpose/Invocation: donor Flyover HTTP/2 pooling; one source-owned client closes on renderer teardown.
+    // Contract: same pinned donor version; AndroidX Startup initializes its Android platform integration.
+    // Verification: actual Apple requests and GitHub release compilation.
+    implementation("com.squareup.okhttp3:okhttp:5.5.1")
     coreLibraryDesugaring("com.android.tools:desugar_jdk_libs:2.1.5")
 }

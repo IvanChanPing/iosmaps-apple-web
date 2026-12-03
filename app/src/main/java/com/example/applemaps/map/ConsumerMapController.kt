@@ -1018,6 +1018,7 @@ private val CONSUMER_NAV_SCRIPT = """
   const BZ = 15, BN = 1 << BZ;
   const BL = {gl:null, prog:null, loc:null, tiles:new Map(), order:[], queue:[], pending:new Map(), failed:new Map(), layer:null, drawn:-1, loaded:0, err:0, upload:null, bytes:0, readyBytes:0, wanted:new Set(), mode:null};
   const FL = new IosFlyoverRenderer({requestFrame:nudge,plan:keys=>bridge()?.onFlyoverPlan(JSON.stringify(keys)),
+    qualityEnabled:()=>true,
     debug:!!bridge()?.diagnosticsEnabled(),report:message=>bReport('flyover '+message),
     error:message=>{if(FL.lastError!==message){FL.lastError=message;bReport(message);if(!FL.drawList().length)bridge()?.onError('3D imagery unavailable','Check your connection or reload the map.')}},
     recovered:()=>{if(FL.lastError){FL.lastError='';bridge()?.onGeometryReady()}}});
@@ -1092,6 +1093,10 @@ private val CONSUMER_NAV_SCRIPT = """
     const satellite=state.map?.mapType==='satellite'||state.map?.mapType==='hybrid';
     FL.setActive(enabled&&satellite);
     if(!enabled||satellite)bStop(gl);
+    // Purpose/Invocation: inactive 2D frames perform only pending resource cleanup, with no GL state queries.
+    // Contract: retire only our resources after preceding passes restored host bindings; active draws restore state.
+    // Visual: regular Apple map panning has no custom 3D pass. Verification: browser touch/GL-call counts.
+    if(!enabled){FL.collect(gl);return;}
     if(!BL.prog)return;
     const saved=IosFlyoverRenderer.saveState(gl);let drew=false;
     try{
