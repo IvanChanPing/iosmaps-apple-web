@@ -108,7 +108,11 @@ class ConsumerMapController(private val context: Context) : LocationListener {
     var onPitchChanged: (Double, Boolean) -> Unit = { _, _ -> }
     private var desiredPitch = 0.0
     private var desiredBuildings = false
-    private val flyoverStore = lazy { FlyoverWebTiles(context.applicationContext) }
+    private val flyoverStore = lazy {
+        FlyoverWebTiles(context.applicationContext) { resources ->
+            main.post { if (!disposed) call("setFlyoverResources", resources) }
+        }
+    }
     /** A network/bridge callback racing destruction must not leave a newly initialized loader alive. */
     private fun flyoverTiles(): FlyoverWebTiles = flyoverStore.value.also { if (disposed) it.close() }
     var onRouteSelected: (Int) -> Unit = {}
@@ -671,6 +675,12 @@ class ConsumerMapController(private val context: Context) : LocationListener {
         @JavascriptInterface fun onFlyoverPlan(raw: String) {
             if (!disposed && resumed) flyoverTiles().updatePlan(raw)
         }
+        /** Purpose/Invocation: forward a settled renderer's idle demand to the existing disk-preparation worker.
+         * Contract: only while resumed; bounded keys are validated by the source, no UI-thread I/O.
+         * Verification: source lifecycle/real tile cache checks and GitHub compilation. */
+        @JavascriptInterface fun onFlyoverIdle(raw: String) {
+            if (!disposed && resumed) flyoverTiles().prepareIdle(raw)
+        }
         @JavascriptInterface fun diagnosticsEnabled(): Boolean = BuildConfig.DEBUG
         /** Clear only our geometry error after tile readiness or switching3D off; preserve base-renderer errors. */
         @JavascriptInterface fun onGeometryReady() = main.post {
@@ -1018,6 +1028,8 @@ private val CONSUMER_NAV_SCRIPT = """
   const BZ = 15, BN = 1 << BZ;
   const BL = {gl:null, prog:null, loc:null, tiles:new Map(), order:[], queue:[], pending:new Map(), failed:new Map(), layer:null, drawn:-1, loaded:0, err:0, upload:null, bytes:0, readyBytes:0, wanted:new Set(), mode:null};
   const FL = new IosFlyoverRenderer({requestFrame:nudge,plan:keys=>bridge()?.onFlyoverPlan(JSON.stringify(keys)),
+    idle:keys=>bridge()?.onFlyoverIdle(JSON.stringify(keys)),
+    qualityEnabled:()=>true,
     debug:!!bridge()?.diagnosticsEnabled(),report:message=>bReport('flyover '+message),
     error:message=>{if(FL.lastError!==message){FL.lastError=message;bReport(message);if(!FL.drawList().length)bridge()?.onError('3D imagery unavailable','Check your connection or reload the map.')}},
     recovered:()=>{if(FL.lastError){FL.lastError='';bridge()?.onGeometryReady()}}});
@@ -1092,6 +1104,10 @@ private val CONSUMER_NAV_SCRIPT = """
     const satellite=state.map?.mapType==='satellite'||state.map?.mapType==='hybrid';
     FL.setActive(enabled&&satellite);
     if(!enabled||satellite)bStop(gl);
+    // Purpose/Invocation: inactive 2D frames perform only pending resource cleanup, with no GL state queries.
+    // Contract: retire only our resources after preceding passes restored host bindings; active draws restore state.
+    // Visual: regular Apple map panning has no custom 3D pass. Verification: browser touch/GL-call counts.
+    if(!enabled){FL.collect(gl);return;}
     if(!BL.prog)return;
     const saved=IosFlyoverRenderer.saveState(gl);let drew=false;
     try{
@@ -1134,6 +1150,10 @@ private val CONSUMER_NAV_SCRIPT = """
   // Contract: no catch-up frame queue; completed GPU/native cache entries remain reusable.
   // Verification: lifecycle/source checks; device background/resume acceptance pending.
   function setRenderingActive(active){state.renderingActive=!!active;if(!active){cancelAnimationFrame(nudgeFrame);nudgeFrame=0;FL.setActive(false)}else nudge()}
+  // Purpose/Invocation: native memory/thermal samples update shared Flyover budgets outside the draw callback.
+  // Contract: bounded validated values only; planner drops prefetch under pressure and uses the latest camera.
+  // Visual/Verification: preserve visible detail; resource arithmetic and browser pressure-plan checks.
+  function setFlyoverResources(resources){FL.configureResources(resources);nudge()}
   function setMapType(type){if(state.map)state.map.mapType=['standard','satellite','hybrid'].includes(type)?type:'standard'}
   // Sheet layout reports obstruction only. Global padding would reposition the live map on close.
   // Explicit setCamera/fitItems consume this value; sheet movement itself has no camera side effects.
@@ -1148,7 +1168,7 @@ private val CONSUMER_NAV_SCRIPT = """
   // Verification: live touch pinch reaches24 with fresh satellite/hybrid imagery requests and zoom-out checks.
   function install(){viewport();const m=window.mapkit?.maps?.[0];if(!m){if(++state.attempts<900)requestAnimationFrame(install);else bridge()?.onError('Consumer map','Timed out waiting for maps.apple.com renderer');return}state.map=m;m.cameraZoomRange=new mapkit.CameraZoomRange({minCameraDistance:0});installBuildings(m);m.isScrollEnabled=true;m.isZoomEnabled=true;m.isRotationEnabled=true;m.showsCompass=mapkit.FeatureVisibility.Visible;m.addEventListener('select',e=>{if(Number.isInteger(e.overlay?.__consumerRouteIndex)){bridge()?.onRoute(e.overlay.__consumerRouteIndex);return}const a=e.annotation||m.selectedAnnotation;if(!a)return;const browse=state.browseAnnotations.includes(a)||state.favouriteAnnotations.get(a.__consumerId)===a;if(a!==state.pin){if(state.pinOwned)releasePin();state.pin=a;state.pinOwned=a===state.appPin}emitSelection(a,urlPlaceId(),30,state.pinOwned?'app-marker':(browse?'apple-browse-marker':'apple-place'))});m.addEventListener('region-change-start',startTracking);m.addEventListener('region-change-end',()=>{stopTracking();publishCamera()});const target=document.querySelector('#shell-map')||document.body;target.addEventListener('pointerdown',e=>{state.pointer={x:e.clientX,y:e.clientY,time:performance.now()};state.gestureSent=false},true);target.addEventListener('pointermove',e=>{if(!state.pointer)return;const d=Math.hypot(e.clientX-state.pointer.x,e.clientY-state.pointer.y);if(d>6&&!state.gestureSent){state.gestureSent=true;bridge()?.onGesture()}},true);target.addEventListener('pointerup',e=>{const p=state.pointer;state.pointer=null;if(!p)return;const d=Math.hypot(e.clientX-p.x,e.clientY-p.y);if(performance.now()-p.time>=500&&d<12){const c=m.convertPointOnPageToCoordinate(new DOMPoint(e.clientX,e.clientY));if(c)bridge()?.onLongPress(JSON.stringify({latitude:c.latitude,longitude:c.longitude}))}},true);bridge()?.onCamera(JSON.stringify({event:'controls',scroll:m.isScrollEnabled,zoom:m.isZoomEnabled,rotation:m.isRotationEnabled,compass:String(m.showsCompass)}));publishCamera();bridge()?.onReady()}
   addEventListener('resize',viewport);visualViewport?.addEventListener('resize',viewport);
-  window.__consumerNavAdapter={setPin,setBrowsePlaces,setFavouritePlaces,setUserLocation,setNavigationPose,setNavigationManeuver,clearNavigation,setRoutes,clearRoutes,setRouteProgress,setMapType,setPitch,setBuildings3DEnabled,setRenderingActive,setCamera,setBottomPadding,fitItems,reportReady};
+  window.__consumerNavAdapter={setPin,setBrowsePlaces,setFavouritePlaces,setUserLocation,setNavigationPose,setNavigationManeuver,clearNavigation,setRoutes,clearRoutes,setRouteProgress,setMapType,setPitch,setBuildings3DEnabled,setRenderingActive,setFlyoverResources,setCamera,setBottomPadding,fitItems,reportReady};
   install();
 })()
 """.trimIndent()

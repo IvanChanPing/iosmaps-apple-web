@@ -10,7 +10,9 @@ plugins {
 
 android {
     namespace = "com.iosmaps.rea"
-    compileSdk = 36
+    // Purpose/Contract: satisfy the donor OkHttp5.5.1 AAR's minCompileSdk37; runtime targets remain below.
+    // Invocation/Verification: GitHub release build; retain target36/min29 and existing package/signing.
+    compileSdk { version = release(37) { minorApiLevel = 1 } }
     defaultConfig {
         // Separate install identity: the original Maps app remains installed independently.
         applicationId = "com.iosmaps.appleweb"
@@ -65,5 +67,9 @@ dependencies {
     implementation("com.google.protobuf:protobuf-javalite:3.22.3")
     // R3dCodec uses the donor's XZ/LZMA implementation for phone-side Flyover decoding.
     implementation("org.tukaani:xz:1.10")
+    // Purpose/Invocation: donor Flyover HTTP/2 pooling; one source-owned client closes on renderer teardown.
+    // Contract: same pinned donor version; AndroidX Startup initializes its Android platform integration.
+    // Verification: actual Apple requests and GitHub release compilation.
+    implementation("com.squareup.okhttp3:okhttp:5.5.1")
     coreLibraryDesugaring("com.android.tools:desugar_jdk_libs:2.1.5")
 }
