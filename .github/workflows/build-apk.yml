@@ -38,7 +38,7 @@ jobs:
         run: |
           # Purpose: app compile37 satisfies OkHttp metadata; Vela modules retain platform36.
           # Contract/Verification: CI-only SDK install; signing tools and runtime targets stay unchanged.
-          "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "platforms;android-36" "platforms;android-37" "build-tools;36.0.0" "cmake;3.22.1" "ndk;27.0.12077973"
+          "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "platforms;android-36" "platforms;android-37.1" "build-tools;36.0.0" "cmake;3.22.1" "ndk;27.0.12077973"
 
       - name: Restore signing identity
         env:

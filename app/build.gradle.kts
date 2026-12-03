@@ -12,7 +12,7 @@ android {
     namespace = "com.iosmaps.rea"
     // Purpose/Contract: satisfy the donor OkHttp5.5.1 AAR's minCompileSdk37; runtime targets remain below.
     // Invocation/Verification: GitHub release build; retain target36/min29 and existing package/signing.
-    compileSdk = 37
+    compileSdk { version = release(37) { minorApiLevel = 1 } }
     defaultConfig {
         // Separate install identity: the original Maps app remains installed independently.
         applicationId = "com.iosmaps.appleweb"
