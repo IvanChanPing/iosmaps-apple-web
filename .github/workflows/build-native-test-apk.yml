@@ -17,6 +17,11 @@ on:
       - 'gradlew'
       - '.github/workflows/build-native-test-apk.yml'
   workflow_dispatch:
+    inputs:
+      diagnostics:
+        description: Enable private diagnostic delivery
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -61,7 +66,11 @@ jobs:
           echo "546d860da2ea86704965aedc65fdf95a2e5cdbf6c0ff8aa365a8cbd006910154  $RUNNER_TEMP/native-test-cert.der" | sha256sum --check -
 
       - name: Compile native test app
+        env:
+          NATIVE_TEST_DIAGNOSTIC_URL: ${{ inputs.diagnostics && secrets.NATIVE_TEST_DIAGNOSTIC_URL || '' }}
+          DIAGNOSTICS_REQUESTED: ${{ inputs.diagnostics || false }}
         run: |
+          if [ "$DIAGNOSTICS_REQUESTED" = true ]; then test -n "$NATIVE_TEST_DIAGNOSTIC_URL"; fi
           bash ./gradlew --no-daemon --max-workers=2 \
             -Dorg.gradle.jvmargs=-Xmx4g \
             -Pkotlin.compiler.execution.strategy=in-process \
