@@ -6,22 +6,12 @@ import java.net.URL
 import java.util.concurrent.atomic.AtomicBoolean
 
 /**
- * Live Flyover format rules (user 2026-12-02: "every time the app opens it checks the box for information about how to
- * handle Flyover in case iOS changes again ... download the new formatting from the box, not require an update ...
- * once per open, no lag").
- *
- * Why: 2026-12-02 Apple's manifest moved style 98/100 from v1237 to v1490 and the first field of R3D section 1 changed
- * tag 1 -> 2, so our hardcoded georeference byte search failed on every new tile. Apple still serves v1237 (verified).
- *
- * What the box can change without an app update (file https://204-168-163-118.sslip.io/trackers/static/flyover-rules.json,
- * written by the box checker tools/flyover-rules/check_flyover_format.py):
- *  - georefMarkers: hex byte patterns that precede the 12 georeference doubles (first match wins);
- *  - pinVersion[style]: request this Apple version instead of the manifest's (emergency pin to a known-good version);
- *  - fallbackVersion[style]: when a tile layer fails to decode at the requested version, fetch it again at this one.
- * Tiles are still fetched by the phone straight from Apple; the box only serves this small JSON.
- *
- * Load: [refreshOnce] runs on its own thread at app start — reads the cached copy (filesDir), then asks the box once
- * (4 s timeouts). Until then the built-in [DEFAULT] is used, so nothing ever waits on the network.
+ * Purpose: refresh Flyover format rules from this public repository without a private server dependency.
+ * Invocation: refreshOnce at app startup; existing rule and tuning lookups are unchanged.
+ * Contract: one background fetch with 4 s timeouts, validated cache and built-in fallback.
+ * GitHub serves renderer-core/flyover-rules.json; map tiles are fetched directly from Apple.
+ * The JSON supplies georeference markers, version pins/fallbacks and numeric tuning values.
+ * Verification: public JSON parsed before publication; GitHub compilation checks the app integration.
  */
 object FlyoverRules {
     class Rules(
@@ -42,12 +32,12 @@ object FlyoverRules {
         source = "built-in",
     )
 
-    const val URL_RULES = "https://204-168-163-118.sslip.io/trackers/static/flyover-rules.json"
+    const val URL_RULES = "https://raw.githubusercontent.com/IvanChanPing/iosmaps-map/codex/native-map-snapshot-46ee565/renderer-core/flyover-rules.json"
 
     @Volatile var current: Rules = DEFAULT
         private set
 
-    /** Human-readable status for the tile log ("rules v3 from box" / "... from cache (box: timeout)"). */
+    /** Human-readable status identifies repository, cache or built-in rules and any refresh error. */
     @Volatile var status: String = "rules v0 built-in"
         private set
 
@@ -65,26 +55,26 @@ object FlyoverRules {
             val cache = File(filesDir, "flyover-rules.json")
             runCatching { if (cache.exists()) apply(parse(cache.readText(), "cache")) }
                 .onFailure { log("flyover rules cache unreadable: ${it.message}") }
-            val boxNote = runCatching {
+            val remoteNote = runCatching {
                 val c = URL(URL_RULES).openConnection() as HttpURLConnection
                 c.connectTimeout = 4000; c.readTimeout = 4000
                 try {
                     if (c.responseCode != 200) error("HTTP ${c.responseCode}")
                     val text = c.inputStream.bufferedReader().use { it.readText() }
-                    val r = parse(text, "box")            // validate before saving
+                    val r = parse(text, "repository")            // validate before saving
                     apply(r)
                     val tmp = File(filesDir, "flyover-rules.json.tmp"); tmp.writeText(text); tmp.renameTo(cache)
                     "ok"
                 } finally { c.disconnect() }
             }.getOrElse { "${it.javaClass.simpleName}: ${it.message}" }
             val r = current
-            status = "rules v${r.rulesVersion} from ${r.source}" + (if (boxNote == "ok") "" else " (box: $boxNote)") +
+            status = "rules v${r.rulesVersion} from ${r.source}" + (if (remoteNote == "ok") "" else " (repository: $remoteNote)") +
                 " markers=${r.georefMarkers.joinToString("|") { it.toHex() }} pin=${r.pinVersion} fallback=${r.fallbackVersion} tune=${r.tune}"
             log("flyover $status")
         }, "flyover-rules").apply { isDaemon = true }.start()
     }
 
-    /** Cache is applied first, then the box copy (the box always wins, so it can also roll a rule back). */
+    /** Cache is applied first, then the validated repository copy, including intentional rule rollbacks. */
     private fun apply(r: Rules) { current = r }
 
     /** Strict parse; throws on anything malformed so a bad file never replaces good rules. */
